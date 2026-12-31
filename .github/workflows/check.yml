@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: License & Advisory Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Audit licenses and advisories (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  check:
+    name: Check, Test & Release Size Guard (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy lint
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run unit tests (headless)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -- --skip capture::tests::capture_screen_works --skip clipboard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check examples
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --examples
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify AGENTS.md size budget
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $len = (Get-Item -LiteralPath 'AGENTS.md').Length
+          Write-Host "AGENTS.md size: $len bytes"
+          if ($len -ge 16384) { throw "AGENTS.md must be smaller than 16384 bytes (got $len)." }
+
+      - name: Build release binary & enforce 6 MiB size guard
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item -LiteralPath 'target\release\loupe.exe'
+          $limit = 6 * 1024 * 1024
+          Write-Host ("Release binary size: {0:N2} MiB ({1} bytes)" -f ($exe.Length / 1MB), $exe.Length)
+          if ($exe.Length -gt $limit) {
+            throw ("Release binary exceeded 6 MiB budget: {0} > {1}" -f $exe.Length, $limit)
+          }

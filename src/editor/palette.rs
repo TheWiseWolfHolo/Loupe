@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 标注颜色调色板（EDT-7 / EDT-19）：工具栏只有 **2 个纯色块 + 1 个渐变色块**（issue #168 follow-up）。
+//! 标注颜色调色板：工具栏只有 **2 个纯色块 + 1 个渐变色块**。
 //! 单击色块即使用；双击纯色块展开自绘取色面板（见 `overlay::toolbar::colorpanel`）改写该色块，
 //! 双击渐变色块换一套渐变（见 `editor::gradient`）。
 //! 覆盖层线程写入 `colors_store`，主线程在截图结束时写回配置持久化。
@@ -15,20 +15,31 @@ pub const SOLID_COUNT: usize = 2;
 /// 渐变色块在 `Action::Color(i)` 里的下标（= `SOLID_COUNT`）。
 pub const GRADIENT_SWATCH: usize = SOLID_COUNT;
 
-/// 纯色块默认颜色（RGBA）：红 / 橙黄（用户反馈白色用不上）。透明度当前固定 255。
-pub const DEFAULT_COLORS: [[u8; 4]; SOLID_COUNT] = [[229, 57, 53, 255], [251, 140, 0, 255]];
+/// 纯色块默认颜色（RGBA）：陶土红 / 琥珀黄（贴合 Editorial 与 PixPin 默认习惯）。透明度固定 255。
+pub const DEFAULT_COLORS: [[u8; 4]; SOLID_COUNT] = [[216, 74, 47, 255], [245, 158, 11, 255]];
 
-/// 取色面板的快捷色块（2 行 × 6 列）：常用 Material 色 + 黑 / 白 / 灰。
+/// 工具栏第二行快捷色点（6 个 Editorial / PixPin 常用色）：
+/// 陶土红 / 琥珀黄 / 翠绿 / 天蓝 / 炭墨 / 象牙白。
+pub const PRESET_COLORS: [[u8; 4]; 6] = [
+    [216, 74, 47, 255],
+    [245, 158, 11, 255],
+    [34, 197, 94, 255],
+    [59, 130, 246, 255],
+    [20, 20, 19, 255],
+    [250, 249, 245, 255],
+];
+
+/// 取色面板的快捷色块（2 行 × 6 列）：常用 Editorial / PixPin 色 + 黑 / 白 / 灰。
 pub const QUICK: [[u8; 4]; 12] = [
-    [255, 255, 255, 255],
-    [0, 0, 0, 255],
+    [250, 249, 245, 255],
+    [20, 20, 19, 255],
     [158, 158, 158, 255],
-    [229, 57, 53, 255],
-    [251, 140, 0, 255],
+    [216, 74, 47, 255],
+    [245, 158, 11, 255],
     [253, 216, 53, 255],
-    [67, 160, 71, 255],
+    [34, 197, 94, 255],
     [0, 172, 193, 255],
-    [30, 136, 229, 255],
+    [59, 130, 246, 255],
     [142, 36, 170, 255],
     [216, 27, 96, 255],
     [109, 76, 65, 255],
@@ -89,7 +100,7 @@ pub fn colors_take() -> Option<[[u8; 4]; SOLID_COUNT]> {
 }
 
 /// 覆盖层线程改过的「当前色块下标」（含渐变色块）：主线程在截图结束时写回配置，
-/// 下次截图沿用上次选中的色块（issue #168 验收反馈）。
+/// 下次截图沿用上次选中的色块。
 static COLOR_INDEX: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 /// 记录当前选中的色块下标。
@@ -150,13 +161,16 @@ mod tests {
         assert_eq!(colors_take(), None, "取出后应清空");
     }
 
-    /// 色块布局（EDT-19）：2 个纯色 + 1 个渐变，渐变下标不在纯色范围内。
+    /// 色块布局：2 个纯色 + 1 个渐变，渐变下标不在纯色范围内。
     #[test]
     fn swatches_are_two_solids_and_a_gradient() {
         assert_eq!(SOLID_COUNT + 1, SWATCH_COUNT, "除纯色外只有渐变色块");
         assert_eq!(GRADIENT_SWATCH, SWATCH_COUNT - 1);
         assert_eq!(DEFAULT_COLORS.len(), SOLID_COUNT);
-        assert_eq!(DEFAULT_COLORS[0], [229, 57, 53, 255], "默认纯色一：红");
-        assert_eq!(DEFAULT_COLORS[1], [251, 140, 0, 255], "默认纯色二：橙黄");
+        assert_eq!(DEFAULT_COLORS[0], [216, 74, 47, 255], "默认纯色一：陶土红");
+        assert_eq!(DEFAULT_COLORS[1], [245, 158, 11, 255], "默认纯色二：琥珀黄");
+        assert_eq!(PRESET_COLORS.len(), 6);
+        assert_eq!(PRESET_COLORS[0], DEFAULT_COLORS[0]);
+        assert_eq!(PRESET_COLORS[1], DEFAULT_COLORS[1]);
     }
 }

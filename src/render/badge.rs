@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 徽标绘制（EDT-12 序号标记 / EDT-20 对勾与叉号）：徽标圆 + 引线箭头 + 内容。
+//! 徽标绘制（序号标记 /对勾与叉号）：徽标圆 + 引线箭头 + 内容。
 //!
 //! 从 `render::mod` 拆出，控制单文件规模。屏幕显示、导出烘焙、工具栏下拉预览共用一份绘制，
 //! 三处观感不会分叉。
 //!
 //! **对勾 / 叉号用矢量描边，不用字符**：字体族缺字时会变成豆腐块，且不同字体下 ✓ / ✕ 的
-//! 宽度与基线差很多，徽标里的视觉重量和数字对不上（ADR 0045）。
+//! 宽度与基线差很多，徽标里的视觉重量和数字对不上。
 
 use tiny_skia::{FillRule, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::editor::{Badge, Kind, Object, Point, Style};
+use crate::editor::{Badge, BadgeStyle, Kind, Object, Point, SerialFormat, Style};
 
-use super::{box_span, draw_arrow, paint, paint_of, text};
+use super::{box_span, draw_arrow, paint, paint_of, rounded_rect_path, text};
 
 /// 对勾折线：相对徽标半径的比例坐标（左下起 → 底拐点 → 右上收尾）。
 const MARK_CHECK: [(f32, f32); 3] = [(-0.42, 0.02), (-0.12, 0.34), (0.44, -0.34)];
@@ -20,12 +20,17 @@ const MARK_CROSS: [[(f32, f32); 2]; 2] = [[(-0.34, -0.34), (0.34, 0.34)], [(-0.3
 /// 符号描边粗细 / 徽标半径（约等于数字的笔画重量）。
 const MARK_STROKE_K: f32 = 0.30;
 
-/// 徽标圆半径：按内容宽度与字号测量后取值（缓存进对象，供几何 / 命中复用）。
-/// 对勾 / 叉号按「与单个数字等宽」估（`0.6 × 字号`），与数字的视觉重量对齐。
+/// 徽标圆半径（默认阿拉伯数字格式，兼容既有调用方）。
 pub fn number_radius(font_size: f32, mark: Badge) -> f32 {
+    number_radius_formatted(font_size, mark, SerialFormat::Arabic)
+}
+
+/// 按序号格式测量徽标圆半径（兼容数字、字母、罗马与中文序号宽度）。
+pub fn number_radius_formatted(font_size: f32, mark: Badge, format: SerialFormat) -> f32 {
     let w = match mark {
         Badge::Num(n) => {
-            text::measure(&n.to_string(), &{
+            let label = format.format(n);
+            text::measure(&label, &{
                 let mut spec = text::FontSpec::new(font_size);
                 spec.bold = true;
                 spec
@@ -37,7 +42,7 @@ pub fn number_radius(font_size: f32, mark: Badge) -> f32 {
     (w * 0.5 + font_size * 0.35).max(font_size * 0.8)
 }
 
-/// 画一个徽标对象：先画徽标边缘引出的箭头（复用直线箭头绘制），再画实心圆与内容。
+/// 画一个徽标对象：先画徽标边缘引出的箭头（复用直线箭头绘制），再按 `badge_style` 与 `format` 画徽标本体。
 pub(super) fn draw_number(pixmap: &mut Pixmap, obj: &Object, tr: Transform) {
     let Kind::Number {
         center,
@@ -45,6 +50,8 @@ pub(super) fn draw_number(pixmap: &mut Pixmap, obj: &Object, tr: Transform) {
         mark,
         font_size,
         radius,
+        style: badge_style,
+        format,
     } = &obj.kind
     else {
         return;
@@ -58,46 +65,143 @@ pub(super) fn draw_number(pixmap: &mut Pixmap, obj: &Object, tr: Transform) {
         let c2 = Point::new(start.x + dx * 2.0 / 3.0, start.y + dy * 2.0 / 3.0);
         draw_arrow(pixmap, start, c1, c2, tip, &obj.style, tr);
     }
-    // 2) 徽标圆 + 内容
+    // 2) 徽标外观 + 内容
     let r = *radius;
     let (ga, gb) = box_span(center.x - r, center.y - r, center.x + r, center.y + r);
     let paint = paint_of(&obj.style, ga, gb);
-    draw_badge_face(pixmap, center, r, *mark, *font_size, &paint, &obj.style, tr);
+    draw_badge_face(
+        pixmap,
+        center,
+        r,
+        *mark,
+        *font_size,
+        *badge_style,
+        *format,
+        &paint,
+        &obj.style,
+        tr,
+    );
 }
 
-/// 徽标圆 + 内容：内容颜色按徽标底色亮度自动取反色（白底用黑字，否则白字），
-/// 避免白徽标上看不见。
+/// 徽标本体 + 内容：支持 5 种外观（实心圆 / 描边圆 / 空心圆 / 纯文字 / 圆角方）与 5 种序号格式。
+#[allow(clippy::too_many_arguments)]
 fn draw_badge_face(
     pixmap: &mut Pixmap,
     center: Point,
     radius: f32,
     mark: Badge,
     font_size: f32,
+    badge_style: BadgeStyle,
+    format: SerialFormat,
     paint: &tiny_skia::Paint,
     style: &Style,
     tr: Transform,
 ) {
-    let mut pb = PathBuilder::new();
-    pb.push_circle(center.x, center.y, radius);
-    if let Some(path) = pb.finish() {
-        pixmap.fill_path(&path, paint, FillRule::Winding, tr, None);
+    let eff = style.effective_color();
+    let contrast = scale_alpha(contrast_ink(eff), eff[3]);
+    let ring_w = (radius * 0.14).clamp(1.5, 3.5);
+    match badge_style {
+        BadgeStyle::FilledCircle => {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(center.x, center.y, radius);
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(&path, paint, FillRule::Winding, tr, None);
+            }
+        }
+        BadgeStyle::OutlinedCircle => {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(center.x, center.y, radius);
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(&path, paint, FillRule::Winding, tr, None);
+                let stroke = Stroke {
+                    width: ring_w,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint::solid_paint(contrast), &stroke, tr, None);
+            }
+        }
+        BadgeStyle::HollowCircle => {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(center.x, center.y, (radius - ring_w * 0.5).max(1.0));
+            if let Some(path) = pb.finish() {
+                let stroke = Stroke {
+                    width: ring_w * 1.15,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, paint, &stroke, tr, None);
+            }
+        }
+        BadgeStyle::TextOnly => {}
+        BadgeStyle::RoundedSquare => {
+            let side = radius * 1.92;
+            let half = side * 0.5;
+            let corner = (radius * 0.44).clamp(2.0, half);
+            if let Some(path) = rounded_rect_path(
+                center.x - half,
+                center.y - half,
+                center.x + half,
+                center.y + half,
+                corner,
+            ) {
+                pixmap.fill_path(&path, paint, FillRule::Winding, tr, None);
+            }
+        }
     }
-    let ink = contrast_ink(style.color);
+
+    let ink = match badge_style {
+        BadgeStyle::FilledCircle | BadgeStyle::OutlinedCircle | BadgeStyle::RoundedSquare => contrast,
+        BadgeStyle::HollowCircle | BadgeStyle::TextOnly => eff,
+    };
     match mark {
         Badge::Num(n) => {
             let mut spec = text::FontSpec::new(font_size);
             spec.bold = true;
-            let label = n.to_string();
+            let label = format.format(n);
             let (tw, th) = text::measure(&label, &spec);
             let pos = Point::new(center.x - tw * 0.5, center.y - th * 0.5 + font_size * 0.08);
-            text::draw(pixmap, pos, &label, &spec, ink, tr);
+            if badge_style == BadgeStyle::TextOnly {
+                text::draw_outlined(pixmap, pos, &label, &spec, ink, tr);
+            } else {
+                text::draw(pixmap, pos, &label, &spec, ink, tr);
+            }
         }
         Badge::Check => draw_mark(pixmap, center, radius, &[&MARK_CHECK], ink, tr),
         Badge::Cross => draw_mark(pixmap, center, radius, &[&MARK_CROSS[0], &MARK_CROSS[1]], ink, tr),
     }
 }
 
-/// 工具栏徽标预览（EDT-20）：格子里的当前形态与下拉项的缩略图。
+fn scale_alpha(mut c: [u8; 4], alpha: u8) -> [u8; 4] {
+    c[3] = ((c[3] as u32 * alpha as u32 + 127) / 255) as u8;
+    c
+}
+
+/// 徽标样式下拉缩略图：绘制五种外观示意（数字 `1`）。
+pub(crate) fn badge_style_preview(
+    pixmap: &mut Pixmap,
+    center: Point,
+    radius: f32,
+    badge_style: BadgeStyle,
+    fill: [u8; 4],
+    ink: [u8; 4],
+) {
+    let style = Style::new(fill, 2.0);
+    let paint = paint::solid_paint(fill);
+    let _ = ink;
+    draw_badge_face(
+        pixmap,
+        center,
+        radius,
+        Badge::Num(1),
+        radius * 1.4,
+        badge_style,
+        SerialFormat::Arabic,
+        &paint,
+        &style,
+        Transform::identity(),
+    );
+}
+
+/// 工具栏徽标预览：格子里的当前形态与下拉项的缩略图。
 /// `fill` 为徽标底色、`ink` 为内容色（调用方已按悬停 / 选中态挑好）。
 pub(crate) fn badge_preview(pixmap: &mut Pixmap, center: Point, radius: f32, mark: Badge, fill: [u8; 4], ink: [u8; 4]) {
     let paint = paint::solid_paint(fill);
@@ -178,8 +282,35 @@ mod tests {
                 mark,
                 font_size: 20.0,
                 radius: number_radius(20.0, mark),
+                style: BadgeStyle::FilledCircle,
+                format: SerialFormat::Arabic,
             },
             style: Style::new(color, 3.0),
+        }
+    }
+
+    #[test]
+    fn all_five_badge_styles_and_formats_render_visible_pixels() {
+        for badge_style in BadgeStyle::ALL {
+            for format in SerialFormat::ALL {
+                let mut pm = new_pixmap(80, 80);
+                let mark = Badge::Num(3);
+                let obj = Object {
+                    kind: Kind::Number {
+                        center: Point::new(40.0, 40.0),
+                        tip: Point::new(40.0, 40.0),
+                        mark,
+                        font_size: 18.0,
+                        radius: number_radius_formatted(18.0, mark, format),
+                        style: badge_style,
+                        format,
+                    },
+                    style: Style::new([216, 74, 47, 255], 3.0),
+                };
+                crate::render::draw_object(&mut pm, &obj);
+                let lit = pm.data().as_chunks::<4>().0.iter().filter(|px| px[3] > 20).count();
+                assert!(lit > 30, "样式 {badge_style:?} 格式 {format:?} 应有明显着墨：lit={lit}");
+            }
         }
     }
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 控件悬浮提示（EDT-10）：鼠标悬停工具栏按钮或圆角控制柄约 400ms 后，
+//! 控件悬浮提示：鼠标悬停工具栏按钮或圆角控制柄约 400ms 后，
 //! 在其外侧弹出小气泡显示「名称 · 快捷键」；悬停立即给按钮底色，按下鼠标即隐藏。
-//! 色块显示「#RRGGBB · 双击改色」（第一段色值、第二段操作方式，issue #122 / #123）。
-//! 决策与取舍（不加开关、一次性定时器）见 `docs/adr/0020-control-tooltips.md`。
+//! 色块显示「#RRGGBB · 双击改色」（第一段色值、第二段操作方式）。
+//! 悬停提示使用一次性计时器。
 //! 气泡几何与绘制见 `paint` 子模块。
 
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -17,12 +17,12 @@ use crate::settings::{
     hotkey::{key_name, vk_name},
 };
 
-use super::Action;
+use super::{Action, ToolGroup};
 
 mod paint;
 pub(crate) use paint::{bubble_rect, draw};
 
-/// 提示延迟（毫秒）。一次性定时器，只在悬停目标变化时重设（ADR 0020）。
+/// 提示延迟（毫秒）。一次性定时器，只在悬停目标变化时重设。
 pub(crate) const DELAY_MS: u32 = 400;
 /// 定时器 ID（覆盖层窗口内唯一，与长截图执行窗口的定时器互不相干）。
 pub(crate) const TIMER_ID: usize = 2;
@@ -69,60 +69,129 @@ impl Tip {
     }
 }
 
-/// 按钮名称；返回 None 表示该控件不提示（第二行字体控件，ADR 0020）。
-/// 色块例外：提示由 `hintable` 单独开启，文案见 `color_tip_text`（issue #122 / #123）。
+/// 按钮名称；返回 None 表示该控件不提示（第二行基础字体控件）。
+/// 色块例外：提示由 `hintable` 单独开启，文案见 `color_tip_text`。
 fn action_label(action: Action) -> Option<&'static str> {
     match action {
+        Action::ToolGroup(ToolGroup::Shapes) => Some("形状工具"),
+        Action::ToolGroup(ToolGroup::Pen) => Some("画笔 / 荧光笔"),
+        Action::ToolGroup(ToolGroup::ArrowLine) => Some("箭头 / 直线 / 放大镜 · Tab 反向箭头"),
+        Action::ToolGroup(ToolGroup::Text) => Some("文本 / 水印"),
+        Action::ToolGroup(ToolGroup::Blur) => Some("模糊 / 马赛克"),
+        Action::ToolGroupMenu(ToolGroup::Shapes) => Some("切换形状工具"),
+        Action::ToolGroupMenu(ToolGroup::Pen) => Some("切换画笔 / 荧光笔"),
+        Action::ToolGroupMenu(ToolGroup::ArrowLine) => Some("切换箭头 / 直线 / 放大镜"),
+        Action::ToolGroupMenu(ToolGroup::Text) => Some("展开文本 / 水印选项"),
+        Action::ToolGroupMenu(ToolGroup::Blur) => Some("展开模糊 / 智能打码"),
         Action::Tool(Tool::Rect) => Some("矩形工具"),
-        Action::Tool(Tool::Arrow) => Some("箭头工具"),
+        Action::Tool(Tool::Arrow) => Some("箭头工具 · Tab 反向"),
         Action::Tool(Tool::Text) => Some("文本工具"),
         Action::Tool(Tool::Highlight) => Some("荧光笔"),
-        Action::Tool(Tool::Blur) => Some("高斯模糊"),
+        Action::Tool(Tool::Blur) => Some("模糊 / 马赛克"),
         Action::Tool(Tool::Glow) => Some("聚光灯"),
-        Action::Tool(Tool::Number) => Some("序号标记"),
-        // EDT-20：序号格子右下角的形态下拉（数字 / 对勾 / 叉号）
+        Action::Tool(Tool::Number) => Some("序号标记 · Tab 调换指向"),
         Action::BadgeMenu => Some("徽标形态"),
         Action::Tool(Tool::Line) => Some("直线工具"),
         Action::Tool(Tool::Ellipse) => Some("椭圆工具"),
         Action::Tool(Tool::Freehand) => Some("手绘"),
-        // ADR 0036：移动态（指针）——拖选区内空白平移选区，拖对象移动该对象
-        Action::Move => Some("移动选区"),
+        Action::Tool(Tool::Loupe) => Some("放大镜"),
+        Action::BlurMosaic => Some("像素马赛克"),
+        Action::BlurDiamond => Some("菱形马赛克"),
+        Action::BlurHexagon => Some("六边形马赛克"),
+        Action::BlurFrosted => Some("毛玻璃"),
+        Action::BlurGaussian => Some("高斯模糊"),
+        Action::BlurSolid => Some("纯色遮盖"),
+        Action::BlurInpaint => Some("智能擦除"),
+        Action::BlurRect => Some("矩形打码"),
+        Action::BlurBrush => Some("画笔涂抹"),
+        Action::BlurSlider => Some("拖动调节强度"),
+        Action::BlurSolidAutoBg => Some("自动取周边底色（一键抹平）"),
+        Action::AutoMosaicPrivacy => Some("隐私智能打码（手机/邮箱/密钥/单号/车牌/二维码）"),
+        Action::AutoMosaicAvatar => Some("头像与人脸智能打码"),
+        Action::AutoMosaicAll => Some("全文智能打码"),
+        Action::Eraser => Some("橡皮擦（右键清空全部）"),
+        Action::ArrowStyle(style) => Some(style.label()),
+        Action::LineShape(shape) => Some(shape.label()),
+        Action::ToggleTextCard => Some("文本底框"),
+        Action::ToggleTextOutline => Some("文本描边"),
+        Action::ToggleWatermark => Some("置顶水印"),
+        Action::GlowDimLess => Some("降低遮罩暗度"),
+        Action::GlowOpacity => Some("遮罩暗度（点击滑条或滚轮调节）"),
+        Action::GlowDimMore => Some("增加遮罩暗度"),
+        Action::FontSize => Some("字号（点击滑条或滚轮调节）"),
+        Action::Move => Some("移动选区 · Ctrl+G 精确尺寸"),
+        Action::SizePill => Some("粗细 / 大小（点击滑条或滚轮调节）"),
+        Action::NumberStyleMenu => Some("徽标样式与符号"),
+        Action::NumberDec => Some("减小下一序号"),
+        Action::NumberInc => Some("增大下一序号"),
+        Action::NumberFormatMenu => Some("序号格式"),
         Action::ToggleFill => Some("填充"),
         Action::LineMenu => Some("线型"),
         Action::Undo => Some("撤销"),
         Action::Redo => Some("重做"),
+        Action::Ocr => Some("识字 · 本地离线（▾ 切换云端）"),
+        Action::OcrMenu => Some("切换识字引擎（本地 / 云端）"),
         Action::Pin => Some("贴图"),
         Action::Longshot => Some("长截图"),
-        Action::Copy => Some("复制"),
+        Action::Record => Some("录屏（GIF / WebP / MP4）"),
+        Action::Copy => Some("复制 · Ctrl+Enter 复制并继续"),
         Action::Save => Some("保存（另存为）"),
-        Action::QuickSave => Some("快速保存"),
+        Action::Close => Some("关闭"),
+        Action::MoreMenu => Some("更多工具（翻译 / 表格 / 公式 / 文档）"),
         _ => None,
     }
 }
 
-/// 组合键的显示名：`UNBOUND` → `None`（气泡里就不带快捷键那一段）。
+/// 组合键的显示名：`UNBOUND` -> `None`（气泡里就不带快捷键那一段）。
 fn combo_key_name(vk: u32, mods: u32) -> Option<String> {
     (vk != UNBOUND).then(|| key_name(vk, mods))
 }
 
-/// 控件是否显示悬停提示：`None` 表示不提示（第二行字体控件，ADR 0020）。
-/// 色块也提示——双击改色不直观，显示色值 + 操作方式（issue #122 / #123）。
+/// 控件是否显示悬停提示：`None` 表示不提示（第二行基础字体控件）。
+/// 色块与快捷色点也提示，便于双击改色或确认色值。
 fn hintable(action: Action) -> bool {
-    matches!(action, Action::Color(_)) || action_label(action).is_some()
+    matches!(action, Action::Color(_) | Action::PresetColor(_)) || action_label(action).is_some()
 }
 
-/// 色块气泡文案：纯色块显示十六进制色值与双击改色；渐变色块显示起止色与双击换一套（EDT-19）。
+/// 色块气泡文案：纯色块显示十六进制色值与双击改色；渐变色块显示起止色与双击换一套。
 fn color_tip_text(c: [u8; 4]) -> String {
     format!("#{:02X}{:02X}{:02X} · 双击改色", c[0], c[1], c[2])
 }
 
-/// 渐变色块气泡：起色 → 止色，双击换一套（不手选色标，见 ADR 0043）。
+/// 渐变色块气泡：起色 -> 止色，双击换一套（不手选色标）。
 fn gradient_tip_text(g: &crate::editor::Gradient) -> String {
     let (a, b) = (g.stops[0], g.stops[crate::editor::GRADIENT_STOPS - 1]);
     format!(
         "#{:02X}{:02X}{:02X} → #{:02X}{:02X}{:02X} · 双击换一套",
         a[0], a[1], a[2], b[0], b[1], b[2]
     )
+}
+
+/// 识字主按钮动态气泡前缀（拼接 ` · Shift+C` 后完整呈现当前本地 / 云端直通模式）。
+fn ocr_tip_label(
+    engine: crate::translate::CloudOcrEngine,
+    direct_cloud: bool,
+    mistral_configured: bool,
+) -> &'static str {
+    use crate::translate::CloudOcrEngine;
+    if direct_cloud {
+        match engine {
+            CloudOcrEngine::MistralOcr => "识字 · Mistral OCR（点击直通 / ▾ 切换）",
+            CloudOcrEngine::VisionLlm => "识字 · 视觉模型（点击直通 / ▾ 切换）",
+            CloudOcrEngine::Local => {
+                if mistral_configured {
+                    "识字 · Mistral OCR（点击直通 / ▾ 切换）"
+                } else {
+                    "识字 · 视觉模型（点击直通 / ▾ 切换）"
+                }
+            }
+        }
+    } else {
+        match engine {
+            CloudOcrEngine::Local => "识字 · 本地离线（▾ 切换云端）",
+            CloudOcrEngine::MistralOcr | CloudOcrEngine::VisionLlm => "识字 · 本地选字（▾ 切换引擎）",
+        }
+    }
 }
 
 /// 气泡文案：「名称 · 快捷键」；无快捷键时只有名称。
@@ -134,7 +203,7 @@ fn compose(label: &str, key: Option<&str>) -> String {
 }
 
 impl Overlay {
-    /// 鼠标移动（EDT-10）：更新悬停目标；变化时重设一次性定时器并撤掉旧气泡。
+    /// 鼠标移动：更新悬停目标；变化时重设一次性定时器并撤掉旧气泡。
     pub(in crate::overlay) fn on_tip_hover(&mut self, x: i32, y: i32) {
         // 拖拽 / 绘制中不提示：按下鼠标已隐藏一次，这里兜住按住之后的移动
         if self.dragging() {
@@ -143,7 +212,7 @@ impl Overlay {
         }
         let hit = self.tip_target(x, y);
         if hit == self.tip.hover {
-            return; // 同一目标内移动不重置计时，避免定时器抖动（ADR 0020）
+            return; // 同一目标内移动不重置计时，避免定时器抖动
         }
         let old_hover = self.hover_rect(self.tip.hover);
         self.tip.hover = hit;
@@ -159,7 +228,7 @@ impl Overlay {
         self.repaint_tip(old_bubble, old_hover);
     }
 
-    /// 悬停延迟到时（EDT-10）：一次性定时器先 Kill，再按当前悬停目标弹气泡。
+    /// 悬停延迟到时：一次性定时器先 Kill，再按当前悬停目标弹气泡。
     pub(in crate::overlay) fn on_tip_timer(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_ID);
@@ -185,26 +254,30 @@ impl Overlay {
             // 按钮：水平对齐按钮，垂直贴整条工具栏外缘（避开第二行）
             Hit::Button(action) => {
                 let bar = self.bar.as_ref()?;
-                let r = bar.hits.iter().find(|(_, a)| *a == action).map(|(r, _)| *r)?;
+                let r = match action {
+                    Action::ToolGroup(g) | Action::ToolGroupMenu(g) => bar.group_rect(g),
+                    Action::Ocr | Action::OcrMenu => bar.ocr_group_rect(),
+                    _ => bar.action_rect(action),
+                }?;
                 Some((r, bar.rect))
             }
-            // 圆角控制柄：没有工具栏，两个方向都贴手柄自身
+            // 圆角控制柄：没有工具栏，两个方向都贴手柄自身（滚动模式下转回画布坐标）
             Hit::Radius => {
                 let obj = self.selected_object()?;
                 let (hx, hy) = objedit::radius_handle_point(obj, self.ui)?;
                 let pick = pick_radius(self.ui);
-                let r = SelRect {
+                let r = self.doc_rect_to_canvas(SelRect {
                     x: hx as i32 - pick,
                     y: hy as i32 - pick,
                     w: pick * 2,
                     h: pick * 2,
-                };
+                });
                 Some((r, r))
             }
         }
     }
 
-    /// 隐藏提示（鼠标按下 / 取消，EDT-10）。
+    /// 隐藏提示（鼠标按下 / 取消）。
     pub(in crate::overlay) fn hide_tip(&mut self) {
         let old_hover = self.hover_rect(self.tip.hover);
         unsafe {
@@ -231,14 +304,43 @@ impl Overlay {
     /// 气泡文案：「名称 · 快捷键」；不提示的控件返回 None。色块显示色值 + 双击改色。
     fn tip_text(&self, hit: Hit) -> Option<String> {
         match hit {
-            // 色块：纯色显示色值 + 双击改色，渐变色块显示起止色 + 双击换一套（issue #122 / #123，EDT-19）
+            // 色块：纯色显示色值 + 双击改色，渐变色块显示起止色 + 双击换一套
             Hit::Button(Action::Color(i)) if i >= crate::editor::GRADIENT_SWATCH => {
                 Some(gradient_tip_text(&self.gradient))
             }
             Hit::Button(Action::Color(i)) => Some(color_tip_text(self.colors[i])),
+            Hit::Button(Action::PresetColor(i)) => crate::editor::palette::PRESET_COLORS
+                .get(i)
+                .map(|c| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])),
+            Hit::Button(Action::Ocr) if self.private => Some("私密截图 · 本地识字".into()),
+            Hit::Button(Action::Ocr) => {
+                let engine = crate::translate::cloud_ocr_engine();
+                let direct = crate::ocr::select::should_direct_cloud_ocr_now();
+                let mistral = crate::translate::mistral_ocr_configured();
+                Some(compose(
+                    ocr_tip_label(engine, direct, mistral),
+                    self.key_suffix(Action::Ocr).as_deref(),
+                ))
+            }
             Hit::Button(a) => Some(compose(action_label(a)?, self.key_suffix(a).as_deref())),
-            // 圆角控制柄（EDT-1/ADR 0010）没有快捷键
+            // 圆角控制柄没有快捷键
             Hit::Radius => Some("圆角 · 拖动调节".into()),
+        }
+    }
+
+    fn tool_vk(&self, tool: Tool) -> u32 {
+        match tool {
+            Tool::Rect => self.tool_keys.rect,
+            Tool::Arrow => self.tool_keys.arrow,
+            Tool::Text => self.tool_keys.text,
+            Tool::Blur => self.tool_keys.blur,
+            Tool::Highlight => self.tool_keys.highlight,
+            Tool::Glow => self.tool_keys.glow,
+            Tool::Number => self.tool_keys.number,
+            Tool::Line => self.tool_keys.line,
+            Tool::Ellipse => self.tool_keys.ellipse,
+            Tool::Freehand => self.tool_keys.freehand,
+            Tool::Loupe => self.tool_keys.loupe,
         }
     }
 
@@ -246,48 +348,75 @@ impl Overlay {
     fn key_suffix(&self, action: Action) -> Option<String> {
         let vk = match action {
             Action::Move => self.tool_keys.move_key,
-            Action::Tool(Tool::Rect) => self.tool_keys.rect,
-            Action::Tool(Tool::Arrow) => self.tool_keys.arrow,
-            Action::Tool(Tool::Text) => self.tool_keys.text,
-            Action::Tool(Tool::Blur) => self.tool_keys.blur,
-            Action::Tool(Tool::Highlight) => self.tool_keys.highlight,
-            Action::Tool(Tool::Glow) => self.tool_keys.glow,
-            Action::Tool(Tool::Number) => self.tool_keys.number,
-            Action::Tool(Tool::Line) => self.tool_keys.line,
-            Action::Tool(Tool::Ellipse) => self.tool_keys.ellipse,
-            Action::Tool(Tool::Freehand) => self.tool_keys.freehand,
+            Action::ToolGroup(ToolGroup::Shapes) => self.tool_vk(self.last_shape),
+            Action::ToolGroup(ToolGroup::Pen) => self.tool_vk(self.last_pen),
+            Action::ToolGroup(ToolGroup::ArrowLine) => self.tool_vk(self.last_arrow_line),
+            Action::ToolGroup(ToolGroup::Text) => self.tool_keys.text,
+            Action::ToolGroup(ToolGroup::Blur) => self.tool_keys.blur,
+            Action::Tool(t) => self.tool_vk(t),
             Action::Longshot => self.longshot_key,
-            Action::Pin => self.pin_key,
+            Action::Pin => return combo_key_name(self.pin_key, self.pin_modifiers).or_else(|| Some("Ctrl+T".into())),
             // 硬编码快捷键：与 `wndproc` 的按键分支保持一致
             Action::Undo => return Some("Ctrl+Z".into()),
             Action::Redo => return Some("Ctrl+Y".into()),
-            Action::Copy => return Some("Ctrl+C".into()),
-            // 保存 / 快速保存的键已可配（ADR 0041）：提示必须读配置，
+            Action::Eraser => return Some("E".into()),
+            Action::NumberDec => return Some("X".into()),
+            Action::NumberInc => return Some("Z".into()),
+            Action::ToggleWatermark => return Some("Shift+W".into()),
+            Action::BlurMosaic
+            | Action::BlurDiamond
+            | Action::BlurHexagon
+            | Action::BlurFrosted
+            | Action::BlurGaussian
+            | Action::BlurSolid
+            | Action::BlurInpaint => {
+                return Some("M".into());
+            }
+            Action::Ocr => return Some("Shift+C".into()),
+            Action::Copy => return Some("Enter".into()),
+            Action::Close => return Some("Esc".into()),
+            // 保存的键已可配：提示必须读配置，
             // 写死的 `Ctrl+S` 在用户改键后就是谎报。`UNBOUND` 时不出后缀。
             Action::Save => return combo_key_name(self.quick.save_key, self.quick.save_modifiers),
-            Action::QuickSave => return combo_key_name(self.quick.key, self.quick.modifiers),
             _ => return None,
         };
         (vk != UNBOUND).then(|| vk_name(vk))
     }
 
-    /// 鼠标位置的提示目标：工具栏按钮优先，其次圆角控制柄。
+    /// 鼠标位置的提示目标：先避让展开中的浮层，工具栏按钮优先，其次圆角控制柄。
     fn tip_target(&self, x: i32, y: i32) -> Option<Hit> {
+        if self.over_font_list(x, y)
+            || self.over_color_panel(x, y)
+            || self.over_line_menu(x, y)
+            || self.over_badge_menu(x, y)
+            || self.over_toolbar_popover(x, y)
+        {
+            return None;
+        }
         if let Some(bar) = self.bar.as_ref()
             && let Some(a) = bar.hit(x, y)
         {
-            // 命中工具栏即定案：第二行控件返回 None（不提示）
-            return hintable(a).then(|| Hit::Button(a));
+            // 命中工具栏即定案：不提示的控件返回 None
+            return hintable(a).then_some(Hit::Button(a));
+        }
+        if self.edit_scroll.is_some() && !self.selection.is_some_and(|s| s.contains(x, y)) {
+            return None;
         }
         let obj = self.selected_object()?;
         let (hx, hy) = objedit::radius_handle_point(obj, self.ui)?;
+        let (dx, dy) = self.canvas_to_doc(x, y);
         let pick = pick_radius(self.ui) as f32;
-        ((hx - x as f32).abs() <= pick && (hy - y as f32).abs() <= pick).then_some(Hit::Radius)
+        ((hx - dx as f32).abs() <= pick && (hy - dy as f32).abs() <= pick).then_some(Hit::Radius)
     }
 
     /// 是否正在拖拽 / 绘制（此期间不提示）。
-    fn dragging(&self) -> bool {
-        self.drag.is_some() || self.draft.is_some() || self.obj_drag.is_some() || self.ctrl_drag.is_some()
+    pub(in crate::overlay) fn dragging(&self) -> bool {
+        self.drag.is_some()
+            || self.draft.is_some()
+            || self.obj_drag.is_some()
+            || self.ctrl_drag.is_some()
+            || self.blur_slider_drag.is_some()
+            || self.size_slider_drag.is_some()
     }
 
     /// 重绘提示相关区域：悬停按钮（底色变化）与旧气泡矩形。
@@ -306,17 +435,17 @@ impl Overlay {
         }
     }
 
-    /// 悬停目标的按钮矩形（脏区用）；手柄与无命中返回 None。
+    /// 悬停目标的按钮矩形（脏区用）；折叠分组返回整个 `39px` 组合单元以防半侧撕裂。
     fn hover_rect(&self, hit: Option<Hit>) -> Option<SelRect> {
         let Hit::Button(action) = hit? else {
             return None;
         };
-        self.bar
-            .as_ref()?
-            .hits
-            .iter()
-            .find(|(_, a)| *a == action)
-            .map(|(r, _)| *r)
+        let bar = self.bar.as_ref()?;
+        match action {
+            Action::ToolGroup(g) | Action::ToolGroupMenu(g) => bar.group_rect(g),
+            Action::Ocr | Action::OcrMenu => bar.ocr_group_rect(),
+            _ => bar.action_rect(action),
+        }
     }
 }
 
@@ -338,9 +467,18 @@ mod tests {
             vh,
             &super::super::Shown {
                 vis: &vis,
+                stroke_row: false,
+                number_row: false,
+                shape_row: false,
+                arrow_row: false,
+                glow_row: false,
                 text_row: false,
+                blur_row: false,
+                blur_mode: crate::editor::BlurMode::Mosaic,
                 show_output: true,
                 show_move: true,
+                standalone_edit: false,
+                anchor_tool: None,
             },
             base(),
         )
@@ -351,34 +489,85 @@ mod tests {
         SelRect { x, y, w, h }
     }
 
-    /// 第一行按钮与色块都有提示；第二行字体控件明确不提示（ADR 0020）。
+    /// 主栏与样式/序号/模糊图标控件均有提示；基础字体控件明确不提示。
     #[test]
     fn labels_cover_first_row_only() {
-        let first_row = Tool::ALL.map(Action::Tool).into_iter().chain([
+        let hinted = Tool::ALL.map(Action::Tool).into_iter().chain([
+            Action::ToolGroup(ToolGroup::Shapes),
+            Action::ToolGroup(ToolGroup::Pen),
+            Action::ToolGroup(ToolGroup::ArrowLine),
+            Action::ToolGroup(ToolGroup::Text),
+            Action::ToolGroup(ToolGroup::Blur),
+            Action::ToolGroupMenu(ToolGroup::Shapes),
+            Action::ToolGroupMenu(ToolGroup::Pen),
+            Action::ToolGroupMenu(ToolGroup::ArrowLine),
+            Action::ToolGroupMenu(ToolGroup::Text),
+            Action::ToolGroupMenu(ToolGroup::Blur),
+            Action::MoreMenu,
+            Action::Move,
+            Action::SizePill,
+            Action::NumberStyleMenu,
+            Action::NumberDec,
+            Action::NumberInc,
+            Action::NumberFormatMenu,
+            Action::FontSize,
+            Action::GlowOpacity,
+            Action::PresetColor(0),
             Action::ToggleFill,
-            // EDT-18：线型格子也得有提示（否则用户只能从下拉猜这一格是什么）
             Action::LineMenu,
+            Action::ToggleTextCard,
+            Action::ToggleTextOutline,
+            Action::ToggleWatermark,
+            Action::BlurMosaic,
+            Action::BlurDiamond,
+            Action::BlurHexagon,
+            Action::BlurFrosted,
+            Action::BlurGaussian,
+            Action::BlurSolid,
+            Action::BlurInpaint,
+            Action::BlurRect,
+            Action::BlurBrush,
+            Action::BlurSlider,
+            Action::BlurSolidAutoBg,
+            Action::AutoMosaicPrivacy,
+            Action::AutoMosaicAvatar,
+            Action::AutoMosaicAll,
             Action::Undo,
             Action::Redo,
+            Action::Ocr,
+            Action::OcrMenu,
             Action::Pin,
             Action::Longshot,
             Action::Copy,
             Action::Save,
-            // OUT-2 / ADR 0041：「快存」也得有提示（否则鼠标悬停什么也不说，
-            // 用户只能从设置页才知道 `Alt+S` 存在）
-            Action::QuickSave,
+            Action::Close,
             Action::Color(0),
         ]);
-        for a in first_row {
+        for a in hinted {
             assert!(hintable(a), "{a:?} 应有提示");
         }
+        assert_eq!(action_label(Action::Close), Some("关闭"));
+        assert_eq!(
+            action_label(Action::SizePill),
+            Some("粗细 / 大小（点击滑条或滚轮调节）")
+        );
+        assert_eq!(action_label(Action::NumberStyleMenu), Some("徽标样式与符号"));
+        assert_eq!(action_label(Action::NumberFormatMenu), Some("序号格式"));
+        assert_eq!(action_label(Action::BlurDiamond), Some("菱形马赛克"));
+        assert_eq!(action_label(Action::BlurHexagon), Some("六边形马赛克"));
+        assert_eq!(action_label(Action::BlurFrosted), Some("毛玻璃"));
+        assert_eq!(action_label(Action::BlurSlider), Some("拖动调节强度"));
+        assert_eq!(
+            action_label(Action::BlurSolidAutoBg),
+            Some("自动取周边底色（一键抹平）")
+        );
+        assert_eq!(action_label(Action::AutoMosaicAvatar), Some("头像与人脸智能打码"));
         for a in [
             Action::FontPick,
             Action::ToggleBold,
             Action::ToggleItalic,
             Action::FontSmaller,
             Action::FontLarger,
-            Action::FontSize,
         ] {
             assert!(action_label(a).is_none(), "{a:?} 不应提示");
         }
@@ -390,9 +579,30 @@ mod tests {
         assert_eq!(compose("填充", None), "填充");
     }
 
-    /// 保存 / 快速保存的快捷键后缀（OUT-2 / ADR 0041）：读配置的键 + 修饰键，
+    #[test]
+    fn ocr_dynamic_tooltips_cover_all_modes() {
+        use crate::translate::CloudOcrEngine;
+        assert_eq!(
+            compose(ocr_tip_label(CloudOcrEngine::Local, false, false), Some("Shift+C")),
+            "识字 · 本地离线（▾ 切换云端） · Shift+C"
+        );
+        assert_eq!(
+            compose(ocr_tip_label(CloudOcrEngine::MistralOcr, true, true), Some("Shift+C")),
+            "识字 · Mistral OCR（点击直通 / ▾ 切换） · Shift+C"
+        );
+        assert_eq!(
+            compose(ocr_tip_label(CloudOcrEngine::VisionLlm, true, false), Some("Shift+C")),
+            "识字 · 视觉模型（点击直通 / ▾ 切换） · Shift+C"
+        );
+        assert_eq!(
+            compose(ocr_tip_label(CloudOcrEngine::MistralOcr, false, true), Some("Shift+C")),
+            "识字 · 本地选字（▾ 切换引擎） · Shift+C"
+        );
+        assert_eq!(action_label(Action::OcrMenu), Some("切换识字引擎（本地 / 云端）"));
+    }
+
+    /// 保存 / 快速保存的快捷键后缀：读配置的键 + 修饰键，
     /// `UNBOUND` 时不出后缀（否则气泡里会出现「未设置」）。
-    /// 映射本身（`Action::Save → self.quick.save_key`）靠代码直接读字段，这里只钉住渲染规则。
     #[test]
     fn save_suffixes_read_key_and_modifiers() {
         use crate::settings::hotkey::{MOD_ALT_BIT, MOD_CTRL_BIT};
@@ -400,12 +610,12 @@ mod tests {
         assert_eq!(combo_key_name(0x53, MOD_ALT_BIT).as_deref(), Some("Alt+S"));
         assert_eq!(combo_key_name(UNBOUND, 0), None, "清空后不应出现后缀");
         assert_eq!(compose("快速保存", combo_key_name(UNBOUND, 0).as_deref()), "快速保存");
-        assert_eq!(action_label(Action::QuickSave), Some("快速保存"));
-        assert!(hintable(Action::QuickSave), "快存按钮必须有悬浮提示");
+        assert_eq!(action_label(Action::Save), Some("保存（另存为）"));
+        assert!(hintable(Action::Save), "保存按钮必须有悬浮提示");
     }
 
     /// 色块气泡：第一段为十六进制色值（与色块颜色一致），第二段为「双击改色」；
-    /// 改色后输入不同颜色，文案随之更新（issue #122 / #123）。
+    /// 改色后输入不同颜色，文案随之更新。
     #[test]
     fn color_tip_shows_hex_then_doubleclick_hint() {
         assert_eq!(color_tip_text([255, 0, 0, 255]), "#FF0000 · 双击改色");
@@ -449,7 +659,7 @@ mod tests {
     #[test]
     fn bubble_flips_above_and_stays_inside() {
         let (vw, vh) = (1366, 768);
-        // 工具栏自身贴在屏幕底部（下方只剩不到气泡高）→ 气泡应翻到它的上方
+        // 工具栏自身贴在屏幕底部（下方只剩不到气泡高）-> 气泡应翻到它的上方
         let bottom = bar_at(sel(100, 400, 292, 300), vw, vh);
         let r = bubble_rect(bottom.hits[0].0, bottom.rect, "高斯模糊 · 4", vw, vh, base());
         assert!(
@@ -469,7 +679,7 @@ mod tests {
         }
     }
 
-    /// 高 DPI 下气泡同步放大（CAP-5）。
+    /// 高 DPI 下气泡同步放大。
     #[test]
     fn bubble_scales_with_dpi() {
         let (vw, vh) = (3840, 2160);

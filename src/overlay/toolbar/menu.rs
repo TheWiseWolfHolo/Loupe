@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 工具栏下拉浮层的公共几何（EDT-18 线型 / EDT-20 徽标形态）。
+//! 工具栏下拉浮层的公共几何（线型 /徽标形态）。
 //! 两处下拉的**取值**不同、**几何完全一致**（行高、内边距、贴边翻转、命中、悬停），
 //! 所以从 `linemenu` 抽出这一份，绘制各自实现（`linemenu::render` / `badgemenu::render`）。
 
@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(two.hit_row(r.x + 4, r.y + 4), None, "超出 rows 的行不命中");
     }
 
-    /// 高 DPI 下面板整体放大（CAP-5）。
+    /// 高 DPI 下面板整体放大。
     #[test]
     fn menu_scales_with_dpi() {
         let a = Menu::open(btn(200, 434), bar(200, 400), 3, 96.0, 1366, 768, base());

@@ -1,202 +1,229 @@
-# AirSnip（轻截）
+<div align="center">
 
-**2 MB 以内的 Windows 截图标注工具。** 待机不占 CPU、常驻内存个位数 MB、按热键 0.1 秒级出画面——
-标注、二次编辑、长截图、贴图、多格式另存，功能一样不少。
+<img src="assets/icons/logo-512.png" alt="Loupe icon" width="96" height="96">
 
-> 纯 CPU 渲染，不依赖 GPU、不套 Electron、不装运行时。解压即用的绿色单文件，在核显迷你主机、虚拟机、远程桌面里同样流畅。
+# Loupe
 
-![AirSnip 截图覆盖层：冻结屏幕、框选区域、底部标注工具栏](assets/hero.webp)
+**Native Windows x64 screenshot, annotation, pinning, scrolling capture, screen recording, and offline OCR utility.**
 
-*按 `F1` 后的样子：屏幕冻结、框选区域，底部一行就是全部标注工具。图中选中了一个矩形标注（可拖动 / 改色 / 删除），另有一条箭头。*
+English | [简体中文](README.zh-CN.md)
 
-## 几条硬指标
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6.svg)](#download--quick-start)
+[![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](#build-from-source)
 
-| 指标 | 表现 | 说明 |
-|---|---|---|
-| **体积** | **单文件 < 2 MB** | 绿色免安装，一个 exe 就是全部（zip 包更小） |
-| **待机内存** | **< 5 MB** | 常驻托盘时的 Private Working Set（实测 1 MB 量级） |
-| **待机 CPU** | **0%** | 事件驱动、无定时轮询，不截图时完全不占 CPU |
-| **热键 → 可用画面** | **≤ 150 ms** | 2560×1440：抓屏 + 暗化 + 覆盖层就绪（0.1 秒级） |
-| **拖框重绘** | **≥ 60 FPS** | 每帧个位数毫秒，16.7 ms 预算留有多倍余量 |
+</div>
 
-> 截图会话期间会按屏幕大小临时分配位图（1440p 约 15 MB），退出覆盖层立即释放——不截图时它几乎不占资源。
-> 以上为上限口径（不会随每次发版漂移）；精确数值与测量方法见 `docs/perf-m5.md`。
+Loupe is written in Rust using `windows-rs`, `tiny-skia`, and DirectWrite. It ships as a single static-CRT executable (~5.3 MiB, `<= 6 MiB` budget) with zero external runtime dependencies, 0% idle CPU usage, no telemetry, and no account requirement. Core capture, annotation, privacy redaction, recording, and offline OCR run locally on your machine.
 
-**为什么能这么小：** 没有 Electron / WebView / .NET 运行时，界面与标注全部由 Rust 直接绘制（tiny-skia 矢量栅格化 + DirectWrite 文字），抓屏走 GDI BitBlt，常驻部分只做「等热键」一件事。不少同类工具自带运行时或基于 Electron，安装包在数十至上百 MB、常驻内存数百 MB 量级——AirSnip 把安装包压到 2 MB 以内、常驻内存压到 1 MB 量级。
+<div align="center">
+<table>
+  <tr>
+    <td><img src="docs/images/settings-light.png" alt="Loupe Settings (Light)" width="420"></td>
+    <td><img src="docs/images/settings-dark.png" alt="Loupe Settings (Dark)" width="420"></td>
+  </tr>
+  <tr>
+    <td align="center">Settings Panel (Light, Achromatic Crystal)</td>
+    <td align="center">Settings Panel (Dark, Achromatic Crystal)</td>
+  </tr>
+</table>
+</div>
 
-## 适合谁
+## Features
 
-- **经常截图写文档 / 提 bug 的人**：热键即出、标完直接粘，不用开大软件
-- **老机器 / 迷你主机 / 虚拟机 / 远程桌面**：不靠 GPU、不吃内存，开机自启无感
-- **不喜欢装东西的人**：一个 exe，删了就卸载干净，不写注册表（自启走任务计划）
-- **在意隐私的人**：本地处理，不联网、不上传、无遥测
+### Capture & Selection
+- **Precision capture**: Region selection, window snapping, and UI Automation (UIA) control-level snapping (`Tab` toggles control snap; scroll wheel climbs the UIA tree). Includes a `13×13` pixel magnifier and live `HEX`/`RGB` color picker (`C` copies color, `Shift` switches format, `Alt+C` copies screen coordinates).
+- **SDR & HDR displays**: GDI `BitBlt` for SDR monitors and DXGI Desktop Duplication (scRGB FP16 with per-display SDR white-level tone mapping) for HDR and mixed-monitor setups.
+- **Flexible capture modes (`Q`)**: Rectangle, freehand lasso, polygon cutout, and `Ctrl+Click` multi-window transparent capture.
+- **Global quick mouse capture**: Hold `Win` and drag anywhere on screen without opening the full overlay: left-drag pins to screen, middle-drag copies the image, right-drag copies OCR text (toggleable in Settings -> Tuning).
+- **Series & repeat workflows**: Multi-copy from one frozen frame (`Ctrl+Enter`), vertical stitch series (`Ctrl+Shift+Enter`), exact pixel dimension entry (`Ctrl+G`), repeat previous rectangle (`Ctrl+R`), private single-shot (`Ctrl+Shift+P` skips history and disables cloud actions), and optional rounded-corner shadow beautify (`B`, `[` / `]`).
+- **Screenshot history**: Keeps up to 20 full-screen captures locally for `,` / `.` browsing and full-text OCR search. Redactions (mosaic, blur, solid fill, smart erase) are baked into the base frame before storing to history.
 
-## 功能
+### Annotation, 7 Erase/Blur Modes & 15-Category Offline Privacy Redaction
+- **Vector annotation suite**: Rectangle, ellipse, line (straight/wavy/multi-vertex polyline), 5 arrow styles, freehand pen, rectangular & brush highlighter, numbered/check/cross badges (5 styles, 5 serial formats), spotlight glow, magnifier loupe, text (card background, outline, full CJK IME candidate positioning), eraser, and topmost watermark.
+- **7 erase & blur modes (`M`)**: Pixel mosaic, diamond mosaic, hexagon mosaic, frosted glass, Gaussian blur, solid fill (supports automatic surrounding background color sampling), and smart erase (built-in dual-pyramid Telea FMM, or optional on-demand offline **MI-GAN** ONNX model ~27 MB in `--ocr-worker`).
+- **15-category offline privacy redaction**: Pure-Rust local detector on top of offline OCR & QR detection covering phone numbers, emails, 18-digit ID numbers, bank cards, IPv4/IPv6/MAC addresses, local user paths, API keys/tokens/JWT/Bearer/query secrets, WeChat/QQ handles, currency amounts & order IDs, license plates, street addresses, QR codes, avatars, faces, and full-text redaction.
 
-### 截图
-- `F1` 触发：全屏冻结 → 框选（八向缩放、方向键 1px 微调 / `Shift` 5px）
-- **框选完成后默认是「移动选区」**：在选区内拖动就是整体挪框（标注跟着走），不会误画出矩形；
-  要画标注先点工具栏的工具（或按 `1`–`0`），画完想回去挪框点「移动」或按 `V`
-- 选区内空白处双击 = 复制完成，一步到位（可在设置里改成「贴到屏幕」）
-- 截图过程中按 `Shift+F1` = **再次截图**：当前画面（含工具栏、选区与已有标注）当作新底图重新框选，
-  用来截 AirSnip 自己的界面；该键只在截图期间生效，可在设置面板改。
-  注意：已有的标注会被拍进新底图变成像素，不再可编辑（不可撤销）
-- 多显示器与负坐标布局正确（Per-Monitor V2 感知；混合 DPI 见「已知限制」）
+<div align="center">
+  <img src="docs/images/toolbar-dark.png" alt="Loupe Floating Annotation Toolbar and Popovers" width="660">
+</div>
 
-### 标注（10 个工具，箭头支持直线与曲线）
+### Desktop Pins
+- **Pin anything**: Pin capture selections, clipboard images/text, File Explorer selected files/folders (`` Alt+` `` or optional HKCU Explorer context menu), animated GIF/WebP, or live updating windows (`Alt+W`).
+- **Pin superpowers**: Mouse-centered zoom, opacity adjustment, thumbnail collapse (`R` / `M`), click-through (`Ctrl+T`), always-on-top toggle (`T`), lock (`L`), rotate/flip/grayscale/invert/brightness (`1`–`8`, `0` reset), in-place recapture & diff compare (`F5`), re-edit annotations (`Space`), paste-replace (`Ctrl+V`), hide self/others (`B`/`V`), shake-to-hide others, virtual desktop spanning, pin groups, and session restore on startup.
+- **Specialized pins**: Tall pins get a floating right-edge scrollbar and viewport-sliced unbounded zoom; text pins re-typeset sharply at any zoom with direct text selection; file and folder cards open on double-click and support `Ctrl+Drag` drag-out to other applications.
 
-工具栏第一个按钮是**移动**（指针）：框选完成后的默认态。点其它按钮（或按数字键）才进入绘制。
+### Scrolling Capture (Longshot), Native Recording & Step Recorder
+- **Scrolling capture**: Manual or smooth auto-scroll (`G`), horizontal scrolling mode (`H`), reverse-scroll deduplication, live preview with 1:1 hover crop loupe (`Shift` for 1px fine tuning), auto-crop (`A`), margin trimming, and direct edit/OCR/pin/save.
+- **Native screen recording**: Region capture to Windows Media Foundation **H.264 MP4**, **GIF**, or **animated WebP** with no external FFmpeg dependency. Supports 15 / 24 / 30 / 60 FPS, Quality / Balanced / Size presets, streaming disk writes (no fixed duration cap), WASAPI system audio loopback + microphone mixing with 0%–200% gain steppers, cursor & click ripple overlay, keystroke HUD, and post-recording trim & speed control.
+- **Step recorder**: Captures click steps with cropped/full window frames and exports Markdown, PDF, or a stitched desktop pin.
 
-| 工具 | 能做什么 |
-|---|---|
-| 矩形 | 描边颜色、线宽、**线型**（实线 / 虚线 / 点划线）、填充、**圆角** |
-| 箭头 | 直线或曲线（三次贝塞尔），头部随线宽缩放；`Shift` 吸附水平 / 垂直 / 45° |
-| 文本 | 中文输入法、系统全部字体、粗体 / 斜体、字号，双击再编辑 |
-| 荧光笔 | 正片叠底半透明色块，不遮挡底图文字 |
-| 高斯模糊 | 拖动区域即模糊，强度滚轮可调 |
-| 聚光灯 | 选区内整体暗化、绘制区域恢复原亮，可叠加多块 |
-| 序号标记 | 按下放圆形徽标（1、2、3…自动递增），拖出箭头指向目标；双击徽标可改编号 |
-| 直线 | 无箭头纯线段，`Shift` 吸附水平 / 垂直 / 45° |
-| 椭圆 | 拖出外接矩形画椭圆，可填充，`Shift` 画正圆 |
-| 手绘 | 按住鼠标自由涂画，点列贝塞尔平滑，颜色 / 线宽可调 |
+### Offline OCR, Optional Cloud AI & Local CLI / MCP Server
+- **Offline PP-OCRv5 & in-process QR/barcode**: Local PP-OCRv5 ONNX Runtime inference (`rapidocr-core`) runs in a short-lived `loupe.exe --ocr-worker` subprocess (DirectML GPU or CPU; exits after 60 s idle to reclaim 100% of GPU driver memory, with CPU-only in-process fallback if the worker is unavailable), while QR decoding (`rqrr`) and 1D barcode decoding (built-in pure Rust) run directly in-process. Drag-select text directly on the overlay or pins, copy as smart layout, raw lines, Markdown, or TSV table, and apply non-destructive highlight/wavy/underline/strikethrough text markup.
+- **Optional cloud translation & OCR (disabled by default)**: Configure your own OpenAI Chat Completions, OpenAI Responses, Gemini, Claude, or Mistral OCR endpoint in Settings -> Model (or `config.toml`) for text translation, vision translate, cloud OCR, LaTeX / Word OMML formula recognition, and document-to-Markdown. Stored API keys are encrypted at rest with Windows **DPAPI** (`dpapi:v1:`) and stripped automatically on config export.
+- **Local CLI & 10-tool MCP server**: Local-only IPC over named pipe `\\.\pipe\loupe-agent` (4 concurrent instances) and stdio MCP (`loupe mcp`, supporting protocol `2026-07-28` and `2025-11-25`).
+  - CLI commands: `capture`, `ocr`, `windows`, `ui-tree`, `select`, `pin`, `steps start --wait`, `history`, `point`, `doctor`, `mcp`.
+  - 10 MCP tools: `capture_screen`, `capture_window`, `list_windows`, `ocr_image`, `read_ui_tree`, `ask_user_to_select`, `pin_image`, `record_user_steps`, `search_history`, `point_at`.
 
-曲线箭头：选中后 1/3、2/3 处出现控制柄，拖出 S 形，双击恢复直线。
-矩形、荧光笔、模糊、聚光灯都支持**圆角**：拖包围框内侧角的小圆柄即可，所见即所得。
+<div align="center">
+<table>
+  <tr>
+    <td><img src="docs/images/ocr-bar-dark.png" alt="Loupe OCR Action Bar" width="420"></td>
+    <td><img src="docs/images/history-search-dark.png" alt="Loupe History Search" width="420"></td>
+  </tr>
+  <tr>
+    <td align="center">Offline OCR Action Bar & Export Menu</td>
+    <td align="center">Local Screenshot History Full-Text Search</td>
+  </tr>
+</table>
+</div>
 
-### 二次编辑
-- 选中对象显示包围框 + 八向手柄：拖动移动、拖角缩放（`Shift` 等比）
-- 绘制态下要挪已有标注：按住 `Ctrl` 拖对象本体，或拖它的包围框边缘；移动态下直接拖就行
-- 平移选区（拖动或方向键）时标注一起跟随，拖手柄缩放只改裁剪范围
-- 选中后按 `Del` / `Backspace` 只删这一个标注，`Ctrl+Z` 一步恢复，不连带撤销其它标注
-- 鼠标在工具栏按钮上停约 0.4 秒，弹出「名称 · 快捷键」悬浮提示（改键后跟着变）
-- 颜色与填充实时作用于选中对象，不用重画；线宽 / 模糊强度 / 字号用滚轮调，同样作用于选中对象；线型（实线 / 虚线 / 点划线）在工具栏下拉里切，同样实时作用于选中对象（EDT-18）
-- **渐变**：色块组第 3 格是渐变色块——单击用、双击换一套；每画一个新对象自动换一套（同色系沿色相环顺路前推，上一套终点接下一套起点，中间提亮，通透不显脏）。矩形 / 箭头 / 直线 / 椭圆 / 手绘 / 序号都支持，虚线渐变也能叠（EDT-19）
-- `Shift` 约束：新建时正方形、箭头方向吸附，编辑时轴向锁定、等比缩放
-- 撤销 / 重做 100 步，一次拖拽 = 一步，误操作随手回退
+## Keyboard Shortcuts
 
-### 输出
-- 剪贴板：`CF_DIB` + 延迟渲染 PNG，粘到微信 / 文档 / 聊天框都不失真
-- **快速保存**：`Alt+S` 一个键按路径模板直接落盘，不弹对话框；模板支持日期 / 时间 / Unix 毫秒变量与 `%VAR%` 环境变量，
-  格式（PNG / JPEG / WebP）与「同名自动加序号 / 覆盖」可选；存完弹一条可点的轻提示（点了直接在资源管理器里定位文件）
-- 另存为：PNG / JPEG / WebP（无损），弹出系统对话框自选路径与格式；文件名按同一份模板预填
-- 记住上次目录与格式，连拍不打断
+### Global Hotkeys (Configurable in Settings -> Hotkeys)
 
-### 长截图
-- 以当前选区为视口，自己滚动页面、`Enter` 收尾，`Ctrl+Z` 可撤销最后一段
-- 全重叠区一致性校验拼接，自动识别固定页眉 / 页脚不重复
-- 拼接过程实时缩略预览，滚到哪看到哪
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+1` | Start screenshot capture |
+| `Ctrl+2` | Pin clipboard image/text (or pin selection inside overlay) |
+| `Ctrl+Shift+2` | Show / hide all pins |
+| `Ctrl+3` | Restore most recently closed pin |
+| `Alt+1` | Custom screenshot |
+| `Alt+W` | Live window pin |
+| `` Alt+` `` | Pin selected file or folder from File Explorer |
+| `Ctrl+Alt+R` | Start screen recording |
+| `Ctrl+Alt+T` | Toggle active window always-on-top |
+| `Win + Left / Middle / Right Drag` | Global quick capture: Pin / Copy image / Copy OCR text |
 
-### 贴图（Pin）
-- `F3` 把选区（含标注）钉在屏幕上，随时对照
-- 拖动、滚轮缩放、`Ctrl`+滚轮调透明度、1px 蓝框、右键菜单
-- 最多 20 张，可一键全部关闭
+### Capture Overlay
 
-### 设置
-- 自绘面板，跟随系统深浅色
-- **工具栏页**：把截图工具栏收成自己常用的那一小块——移动 + 10 个工具 / 2 个纯色 + 渐变 / 填充·线型·撤销·重做·字体行 / 贴图·长截图 / 复制·保存 逐项可隐，组头一键全显或全隐；
-  隐藏只影响绘制，快捷键与输出照旧（藏了保存按钮，`Ctrl+S` 照样能存）
-- 开机自启、全部快捷键改键（含冲突检测与输入法兼容）
-- 贴图默认位置（原位置 / 屏幕中间）、双击选区空白的动作（复制 / 贴图）、主题
-- **保存页**：快速保存的路径模板（带变量说明与实时预览）、格式、同名策略、保存后是否弹提示 / 是否同时复制剪贴板、一键打开 / 更改模板目录
-- 「关于」页：版本、许可、第三方组件清单、项目地址
+| Shortcut | Action |
+| --- | --- |
+| `Q` | Cycle capture mode (Rectangle / Lasso / Polygon / Multi-Window) |
+| `F` / `Ctrl+A` | Select current monitor (`Ctrl+A` twice selects entire virtual desktop) |
+| `R` / `Shift+R` | Select last region / cycle recent 20 regions |
+| `Tab` | Toggle UIA control snap (before selection) / Rect <-> Ellipse / Line style / Polyline arrow |
+| `W` `A` `S` `D` or Arrows | Move cursor 1px (before selection) |
+| Arrows / `Ctrl+Arrows` / `Shift+Arrows` | Move selection 1px / Expand edge 1px / Shrink edge 1px |
+| `C` / `Shift` / `Alt+C` | Copy magnifier color / Toggle HEX & RGB / Copy cursor coordinates |
+| `1`–`9`, `0`, `V`, `E` | Rect (`1`), Ellipse (`2`), Line (`3`), Arrow (`4`), Freehand (`5`), Highlighter (`6`), Blur (`7`), Text (`8`), Number (`9`), Spotlight (`0`), Move (`V`), Eraser (`E`) |
+| `M` | Cycle 7 blur/erase modes (when Blur tool or object is active) |
+| `Z` / `X` / `Shift+B` | Increment / decrement badge serial number / cycle 5 badge styles |
+| `Shift+W` / `Alt+W` | Toggle watermark / edit watermark text |
+| `B` / `[` `]` | Toggle rounded-corner shadow beautify / decrease or increase corner radius |
+| `G` / `P` / `` ` `` | Rule-of-thirds grid / Relative coordinates / Toggle captured cursor |
+| `,` / `.` | Step backward / forward through local screenshot history |
+| `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) / `Ctrl+Shift+Del` | Undo / Redo / Clear all annotations |
+| `L` | Start scrolling capture (Longshot) |
+| `O` / `Shift+C` | Run offline OCR on selection |
+| `Shift+Q` / `Shift+E` | Quick OCR table (TSV) / structured document (Markdown) |
+| `Enter` / `Ctrl+C` | Copy image and finish |
+| `Ctrl+2` / `Ctrl+T` | Pin selection to desktop |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save As / Quick Save |
+| `Ctrl+Shift+C` | Copy image as Markdown Base64 |
+| `Ctrl+Shift+1` | Recapture current overlay (capture Loupe's own UI) |
+| `Ctrl+Enter` / `Ctrl+Shift+Enter` / `Backspace` | Continuous multi-copy / Vertical stitch series / Undo last stitched piece |
+| `Ctrl+G` | Enter exact selection pixel width and height |
+| `Ctrl+R` | Repeat previous rectangular capture on the same window |
+| `Ctrl+Shift+P` | Private single-shot (skip history and disable cloud actions) |
+| `F5` | Refresh underlying screen capture while keeping selection & annotations |
+| `Esc` / `Ctrl+W` | Cancel / close overlay |
 
-## 快捷键
+### Pin Windows
 
-截图界面（覆盖层）：
+| Shortcut | Action |
+| --- | --- |
+| `1` / `2` (or Numpad) | Rotate 90° clockwise / counter-clockwise |
+| `3` / `4` (or Numpad) | Flip horizontal / vertical |
+| `5` / `6` (or Numpad) | Toggle grayscale / invert colors |
+| `7` / `8` (or Numpad) | Increase / decrease brightness |
+| `0` (or Numpad) | Reset all transforms, effects, zoom, and opacity |
+| `R` / `M` / Double-click | Collapse to thumbnail / expand |
+| `H` | Toggle annotations visibility |
+| `T` / `Ctrl+T` | Toggle always-on-top / click-through |
+| `L` | Lock / unlock pin |
+| `Y` | Toggle pin border & shadow |
+| `B` / `V` | Hide current pin / hide all other pins |
+| `P` | Pause / resume GIF or animated WebP |
+| `F5` | In-place recapture & diff comparison |
+| `Space` | Re-edit annotations on this pin |
+| `O` (`Ctrl+O`) / `E` | Interactive OCR selection / toggle OCR overlay |
+| `Shift+C` / `Shift+Q` / `Shift+E` / `Shift+D` | Copy OCR text / table TSV / doc Markdown / decode QR & barcode |
+| `Alt+C` | Pick color under cursor |
+| `Ctrl+C` / `Ctrl+V` | Copy image (or text/file path) / Paste-replace from clipboard |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save image / Quick Save |
+| `=` (`+`) / `-` / Wheel | Zoom in / out (`Shift+Wheel` for 1% fine zoom) |
+| `[` / `]` / `Ctrl+Wheel` | Decrease / increase opacity |
+| `Tab` / `Shift+Tab` | Focus next / previous pin |
+| `Esc` / `Ctrl+W` | Close pin (supports optional double-Esc confirmation) |
+| `Shift+Esc` / `Ctrl+D` | Destroy pin permanently without history |
 
-| 按键 | 动作 |
-|---|---|
-| `Enter` / `Ctrl+C` / 选区内双击 | 复制到剪贴板并退出（双击可在设置里改为「贴到屏幕」） |
-| `Ctrl+S` | 另存为（PNG / JPEG / WebP） |
-| `Alt+S` | 快速保存：按路径模板直接落盘，不弹对话框（可改） |
-| `F3` | 把选区贴到屏幕 |
-| `S` | 长截图（当前选区为视口，可改） |
-| `F` | 全屏：把鼠标所在那块显示器的整屏选上（无选区时生效，可改） |
-| `R` | 上次区域：复用本次运行里上次框选的区域（无选区时生效，可改） |
-| `Shift+F1` | 再次截图：把当前画面当作新底图重新框选（用于截取本软件界面，可改） |
-| `V` | 回到「移动选区」态（可改）：拖选区内空白平移选区（标注跟随），拖对象移动该对象 |
-| `1`–`9`、`0` | 切换工具（矩形 / 箭头 / 文本 / 荧光笔 / 模糊 / 聚光灯 / 序号 / 直线 / 椭圆 / 手绘，可改） |
-| `Ctrl+Z` / `Ctrl+Y` · `Ctrl+Shift+Z` | 撤销 / 重做 |
-| `Del` / `Backspace` | 删除选中的那个标注（一步撤销可恢复，不影响其它标注） |
-| 方向键（`Shift` ×5） | 微调选中对象；无选中时移动选区框 |
-| `Shift` + 拖动 | 正方形 / 箭头方向吸附 / 轴向锁定 / 等比缩放 |
-| 按住空格 + 拖动 | 移动整个选区（移动态下直接拖即可，空格只是另一种按法） |
-| 滚轮 | 调线宽 / 模糊强度 / 字号（悬停对象或空白处） |
-| `Esc` | 取消截图 |
+### Scrolling Capture (Longshot)
 
-贴图窗口：左键拖动、滚轮缩放、`Ctrl`+滚轮透明度、双击 / `Esc` 关闭、右键菜单、`Ctrl+F3` 边框开关、方向键移动。
+| Shortcut | Action |
+| --- | --- |
+| `G` | Toggle smooth auto-scroll |
+| `H` | Toggle horizontal scrolling capture |
+| `A` | Toggle auto-crop |
+| `K` / `J` (`Shift+K` / `Shift+J`, `R`) | Crop top / bottom edge (hold `Shift` to undo, `R` resets crop) |
+| `M` | Adjust capture region |
+| `E` / `Shift+C` | Open in annotation editor / Run offline OCR |
+| `Enter` / `Ctrl+2` (`Ctrl+T`) / `Ctrl+Shift+S` | Copy / Pin / Quick Save |
+| `Esc` / `Ctrl+W` | Cancel |
 
-全局热键默认 `F1` 截图、`F3` 贴图，可在设置面板修改（也支持 `PrtScn` 这类只发松键消息的系统键）；无修饰键会抢占其他程序按键，建议用 `Ctrl` / `Alt` 组合。
-「再次截图」（默认 `Shift+F1`）只在截图过程中生效：按一下就把当前画面（含工具栏、选区、已有的标注）当作新底图重新框选，用来截 AirSnip 自己的界面。
-鼠标中键与两个侧键可当截图 / 贴图 / 贴图边框键（Raw Input 订阅，不抢占其他程序）：不支持鼠标 + 修饰键组合，也无需担心按键被吞。
+## Download & Quick Start
 
-## 系统要求
-
-- **Windows 10 及以上（64 位）**；Windows 11 已实测。只提供 x64 构建。
-- **Windows 7 / 8 / 8.1 无法运行**，且不是功能缺失——exe 在加载阶段就会被系统拒绝，双击后通常弹「无法定位程序输入点 WaitOnAddress 于动态链接库 KERNEL32.dll 上」或被提示缺少 `api-ms-win-core-synch-l1-2-0.dll`，进程起不来。
-
-  原因：程序静态导入了 Windows 10 之前不存在的系统 API——`WaitOnAddress`（Windows 8 引入，Rust 标准库从 1.78 起用它做锁）、`GetDpiForMonitor`（8.1）、`GetDpiForWindow`（10 1607）。这些是导入表里的必解析项，无法运行时降级；要在 Win7 上跑需要自行编译 Rust 标准库（tier-3 目标 `x86_64-win7-windows-msvc`），本项目不做这个取舍。完整原因与导入项清单见 [#94](https://github.com/bd-dxg/airsnip/issues/94)。
-
-## 下载与使用
-
-1. 从 [Releases](https://github.com/bd-dxg/airsnip/releases) 下载 `airsnip-v*-win-x64.zip`，解压到任意目录（绿色单文件，无需安装）
-2. 双击 `airsnip.exe`：程序**需要管理员权限**（否则无法覆盖管理员权限的窗口，见 ADR 0003），首次运行会弹 UAC，请选「是」
-3. 启动后托盘常驻（无主窗口），按 `F1` 截图 / `F3` 贴图
-4. 托盘左键打开设置，右键为「设置 / 退出」
-5. 配置位置：`%APPDATA%\airsnip\config.toml`
-
-**自动更新**：启动后 3 秒静默检查一次新版本（可在设置 → 关于页关闭），发现新版本时弹托盘气泡提示；到「关于 → 版本更新」点一下即可下载并自动替换重启。清单与安装包优先走国内加速镜像，GitHub 直连兜底；清单用 ed25519 签名 + SHA-256 校验，验签不过不会安装。
-
-**首次运行提示**：exe 未做代码签名，Windows SmartScreen 可能提示「已保护你的电脑」——点「更多信息」→「仍要运行」。
-
-**从旧版 `jietu`（v0.5.0 及更早）升级**：本版改名为 AirSnip，**不做自动迁移**，请手动完成三件事——
-1. 删除旧的开机自启任务（管理员 PowerShell）：`schtasks /delete /tn jietu /f`
-2. 退出并删除旧版 `jietu.exe`：新旧版的单实例互不排斥，同时运行会抢同一组热键
-3. 设置需重设一次（新配置在 `%APPDATA%\airsnip\config.toml`）；旧截图仍在 `图片\jietu`，不会自动搬家
-
-## 构建与开发
+1. Download the latest release from [GitHub Releases](https://github.com/TheWiseWolfHolo/Loupe/releases):
+   - **`loupe-v<version>-x86_64-windows.exe`**: Standalone executable (no external VC++ runtime needed).
+   - **`loupe-v<version>-x86_64-portable.zip`**: Portable package with `portable.flag` (stores config, history, pins, and models in `.\data\`), license files, and `scripts/install-models.ps1`.
+2. **Windows SmartScreen note**: Loupe is built openly without a paid commercial Authenticode certificate. On first run, Windows SmartScreen may show *"Windows protected your PC"*. Verify the file hash against `SHA256SUMS.txt` (or build from source), then click **More info -> Run anyway**.
+3. **Optional offline OCR & MI-GAN models**: Release archives intentionally do not bundle third-party model weights or Microsoft's proprietary `DirectML.dll`. Run the SHA-256 verified downloader when you want offline OCR or offline AI erase:
 
 ```powershell
-cargo run                 # 开发版（不提权，可调试）
-cargo build --release     # 发布版（manifest 要求管理员权限，单文件）
-cargo test                # 单测（336 项，另 7 项需 --ignored 手动触发）
-cargo fmt --check         # 格式化检查
-cargo deny check          # 依赖许可证 / 安全公告 / 来源检查
-pwsh scripts/package.ps1  # 打包 dist\airsnip-v{版本}-win-x64.zip / .exe
-pwsh scripts/gen-latest-json.ps1 -Notes "说明"  # 生成并签名自动更新清单 latest.json
+# Download PP-OCRv5 models + ONNX Runtime + DirectML into %APPDATA%\loupe\models
+pwsh -File scripts/install-models.ps1
+
+# Also download optional MI-GAN offline AI erase model (~27 MB)
+pwsh -File scripts/install-models.ps1 -WithInpaint
+
+# Portable mode: target .\data\models beside loupe.exe
+pwsh -File scripts/install-models.ps1 -ModelsDir .\data\models
 ```
 
-技术栈：Rust 1.98（edition 2024）、windows-rs 0.62、tiny-skia 0.12（矢量栅格化）、DirectWrite（文字）、serde / toml、png / jpeg-encoder / image-webp。MSVC 运行时**静态链接**，exe 不依赖 VC++ Redistributable。当前版本 v0.14.0。
+4. **Portable mode**: Create an empty `portable.flag` file in the same directory as `loupe.exe`. Loupe will store `config.toml`, pins, history, and `models\` in `<exe_dir>\data\` instead of `%APPDATA%\loupe\`.
 
-## Star History
+## Build from Source
 
-<a href="https://www.star-history.com/?repos=bd-dxg%2Fairsnip&type=date&releases=&legend=bottom-right">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=bd-dxg/airsnip&type=date&theme=dark&legend=bottom-right" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=bd-dxg/airsnip&type=date&legend=bottom-right" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=bd-dxg/airsnip&type=date&legend=bottom-right" />
- </picture>
-</a>
+Requires Windows 10/11 x64, Rust stable (2024 edition), and MSVC C++ Build Tools.
 
-## 已知限制
+```powershell
+# Build release binary (static MSVC CRT)
+cargo build --release
 
-- 发布版以管理员权限运行（覆盖 / 操作管理员窗口需要，见 ADR 0003）；开机自启走任务计划而非注册表
-- 独占全屏游戏、DRM 保护内容可能抓到黑屏（系统限制，非本程序可绕过）
-- 界面仅简体中文，代码层预留 i18n
-- 多屏混合 DPI 尚未在实机验证（无环境）；单屏与负坐标多屏已实测正常
-- 极端组合下工具栏可能比屏幕还宽（例如 1366×768 配 200% 界面缩放），右侧按钮会被裁掉一角；
-  到设置 →「工具栏」里隐藏不用的元素即可恢复（快捷键始终不受影响，ADR 0033）
+# Run quality checks (fmt, clippy, headless unit tests)
+pwsh -File scripts/check.ps1
 
-## 文档
+# Audit crate licenses & security advisories
+cargo deny check
 
-- `screenshot-tool-PRD.md` — 完整需求与技术方案（性能红线、风险对策）
-- `docs/adr/` — 架构决策记录
-- `docs/release-notes/` — 各版本发布说明
-- `docs/perf-m5.md` — 性能实测数据与优化过程
-- `THIRD-PARTY.md` — 第三方组件声明
+# Install to %LOCALAPPDATA%\Programs\Loupe (per-user, no UAC)
+pwsh -File scripts/install-local.ps1
+```
 
-## 许可
+### Dual-Signed Updates & Custom Release Channels
 
-[GPL-3.0-only](LICENSE)。源文件均带 SPDX 标注；依赖均为宽松许可证（MIT / Apache-2.0 / BSD / Zlib / IJG 等），与 GPL-3.0 兼容。
+In-app update checks are **disabled by default** and target GitHub Releases (`latest.json`). Every update manifest must pass **both** Ed25519 and FIPS 204 ML-DSA-65 signature verification plus binary SHA-256 verification. Forks or custom distributions can override the manifest URL (standard HTTPS port 443) and embedded public keys at compile time using `LOUPE_UPDATE_MANIFEST_URL`, `LOUPE_UPDATE_ED25519_PUBKEY`, and `LOUPE_UPDATE_MLDSA65_PUBKEY`, and generate keys/manifests with `cargo run --example update-keygen -- --out <dir-outside-repo>` and `cargo run --example update-sign`.
 
-感谢 [LinuxDo](https://linux.do/) 社区
+## Documentation & Community
+
+- [Architecture](docs/ARCHITECTURE.md): threading model, coordinate spaces, HDR capture, and IPC
+- [Decisions](docs/DECISIONS.md): key engineering tradeoffs
+- [Contributing](CONTRIBUTING.md): setup, coding conventions, and PR checklist
+- [Security Policy](SECURITY.md): local-first security model and vulnerability reporting
+- [Third-Party Notices](THIRD-PARTY.md): Rust crate licenses, Phosphor icons, and optional models/runtimes
+
+## License & Attribution
+
+Loupe is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Loupe originally started as a fork of [AirSnip (轻截)](https://github.com/bd-dxg/airsnip) (`GPL-3.0-only`) and is independently developed and maintained with its upstream AirSnip Git history preserved.

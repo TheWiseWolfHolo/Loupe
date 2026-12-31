@@ -6,9 +6,9 @@
 //!
 //! 用法：
 //! ```text
-//! cargo run --release --example uia-hang
+//! cargo run --example uia-hang
 //! # 另一个终端：
-//! cargo run --release --example uia-probe -- follow 60
+//! cargo run --example uia-probe -- follow 60
 //! # 把鼠标移到那个「UIA 卡死测试窗口」上，看单次查询耗时（预期会卡到秒级）
 //! ```
 //!
@@ -31,7 +31,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 fn main() {
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).expect("GetModuleHandleW").into();
-        let class = w!("airsnip.uia-hang");
+        let class = w!("loupe.uia-hang");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,

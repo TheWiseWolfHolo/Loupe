@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 字体列表面板（EDT-4）：工具栏第二行字体按钮展开的自绘浮层。
+//! 字体列表面板：工具栏第二行字体按钮展开的自绘浮层。
 //! 每行用该字体自身渲染（所见即所选），当前字体高亮；滚轮滚动。
-//! 布局/命中/滚动在本模块，绘制见 `paint`。尺寸基准为 100% DPI，经 `Ui` 缩放（CAP-5）。
+//! 布局/命中/滚动在本模块，绘制见 `paint`。尺寸基准为 100% DPI，经 `Ui` 缩放。
 
 mod paint;
 pub(in crate::overlay) use paint::render;
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(panel.top, panel.max_top(), "下滚到底应停在末行");
     }
 
-    /// 高 DPI 下面板整体放大，行高与命中区同步（CAP-5）。
+    /// 高 DPI 下面板整体放大，行高与命中区同步。
     #[test]
     fn panel_scales_with_dpi() {
         let base_panel = FontPanel::open(

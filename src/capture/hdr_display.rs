@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! HDR 显示器状态探测（CAP-1，issue #75）：读取高级色彩（HDR）是否启用与 SDR 白点。
+//! HDR 显示器状态探测：读取高级色彩（HDR）是否启用与 SDR 白点。
 //!
 //! 抓屏走 GDI `BitBlt` 时在 HDR 桌面上会拿到被压平的 8bit 帧（整屏约 23% 像素爆成纯白），
 //! 因此需要先判断目标显示器是否处于 HDR 模式，再决定是否走 DXGI 抓屏 + 色调映射。

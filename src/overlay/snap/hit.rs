@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 窗口命中查询（CAP-6 / ADR 0037，issue #62）：Z 序枚举顶层窗口，第一个「可见、含光标、不是本覆盖层」
+//! 窗口命中查询：Z 序枚举顶层窗口，第一个「可见、含光标、不是本覆盖层」
 //! 的窗口即目标。边界取 DWM 扩展边框——`GetWindowRect` 含 Win10+ 不可见的缩放边框与阴影，
 //! 吸出来的矩形会比视觉窗口大若干像素。
 //!
@@ -9,7 +9,8 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDNEXT, GetClassNameW, GetTopWindow, GetWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    IsIconic, IsWindowVisible, WS_CHILD, WS_EX_TRANSPARENT,
 };
 
 use super::super::geometry::SelRect;
@@ -34,9 +35,10 @@ pub(super) fn window_at(
             && let Some(hit) = raw_window_rect(hwnd)
             && contains(hit, sx, sy)
             && is_candidate(hwnd)
-            // 命中判定用 `GetWindowRect`（便宜），最终矩形才问 DWM（贵）；
-            // DWM 拿不到有意义的矩形（DirectX 独占全屏等）就整个跳过，不回退 `GetWindowRect`
-            && let Some(frame) = dwm_frame_rect(hwnd)
+            // 优先取 DWM 扩展边框（去掉不可见缩放边框与阴影）并按视觉边框复核命中，
+            // 避免光标停在不可见阴影外缘时高亮吸附却点击无反应。
+            && let frame = resolve_frame_rect(dwm_frame_rect(hwnd), hit)
+            && contains(frame, sx, sy)
             && let Some(rect) = clip(frame, origin, size)
         {
             return Some((hwnd.0 as isize, rect));
@@ -46,19 +48,43 @@ pub(super) fn window_at(
     None
 }
 
-/// 候选窗口筛选：可见、未最小化、未被 DWM 隐身、不是桌面壳。
+/// 候选窗口筛选：可见、未最小化、非鼠标穿透幽灵浮层、未被 DWM 隐身、不是桌面壳。
 fn is_candidate(hwnd: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if !is_snap_style_eligible(style, ex) {
             return false;
         }
     }
     !is_cloaked(hwnd) && !is_desktop(hwnd)
 }
 
+/// 判断窗口扩展样式是否包含 `WS_EX_TRANSPARENT`（0x20），用于排除鼠标穿透幽灵浮层。
+fn is_click_through_exstyle(ex: i32) -> bool {
+    (ex as u32 & WS_EX_TRANSPARENT.0) != 0
+}
+
+/// 判断窗口样式是否为无边框顶层 `WS_POPUP`（Electron / Chromium / 媒体播放器等：置位 `WS_POPUP` 且不含 `WS_CAPTION`）。
+fn is_frameless_popup_style(style: i32) -> bool {
+    (style as u32 & 0x80C0_0000) == 0x8000_0000
+}
+
+/// 纯函数：根据 `GWL_STYLE` 与 `GWL_EXSTYLE` 判定窗口是否允许作为吸附候选。
+/// 排除 `WS_EX_TRANSPARENT` 鼠标穿透浮层，同时保留无边框顶层 `WS_POPUP` 与常规顶层窗口。
+fn is_snap_style_eligible(style: i32, ex: i32) -> bool {
+    if is_click_through_exstyle(ex) {
+        return false;
+    }
+    is_frameless_popup_style(style) || (style as u32 & WS_CHILD.0) == 0
+}
+
 /// DWM 隐身的窗口（`DWMWA_CLOAKED`）：UWP 挂起、虚拟桌面切换后残留的幽灵窗口，
 /// 视觉上不存在但仍在 Z 序里，不跳过就会吸到看不见的矩形。
-fn is_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     let ok = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32) }
         .is_ok();
@@ -83,7 +109,7 @@ fn raw_window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
 }
 
 /// DWM 扩展边框（屏幕物理像素）：去掉不可见的缩放边框与阴影，与视觉边界一致。
-fn dwm_frame_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn dwm_frame_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rc = RECT::default();
     unsafe {
         DwmGetWindowAttribute(
@@ -95,6 +121,10 @@ fn dwm_frame_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     }
     .ok()?;
     nonempty(rc)
+}
+
+fn resolve_frame_rect(dwm: Option<(i32, i32, i32, i32)>, raw: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    dwm.unwrap_or(raw)
 }
 
 fn nonempty(rc: RECT) -> Option<(i32, i32, i32, i32)> {
@@ -166,5 +196,56 @@ mod tests {
         assert!(!contains(r, 30, 20));
         assert!(!contains(r, 20, 30));
         assert!(!contains(r, 9, 10));
+    }
+
+    #[test]
+    fn resolve_frame_rect_falls_back_to_window_rect_when_dwm_unavailable() {
+        let raw = (10, 20, 800, 600);
+        let dwm = (18, 20, 784, 592);
+        assert_eq!(resolve_frame_rect(Some(dwm), raw), dwm);
+        assert_eq!(resolve_frame_rect(None, raw), raw);
+    }
+
+    #[test]
+    fn click_through_exstyle_rejects_ws_ex_transparent() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST};
+
+        assert!(!is_click_through_exstyle(0));
+        assert!(!is_click_through_exstyle(
+            (WS_EX_TOPMOST.0 | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0) as i32
+        ));
+        assert!(is_click_through_exstyle(WS_EX_TRANSPARENT.0 as i32));
+        assert!(is_click_through_exstyle(
+            (WS_EX_TOPMOST.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32
+        ));
+    }
+
+    #[test]
+    fn frameless_popup_without_transparent_remains_eligible_snap_candidate() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+
+        // Electron / Chromium / 媒体播放器等无边框顶层 WS_POPUP 窗口：(style & 0x80C0_0000) == 0x8000_0000
+        let frameless_popup = (WS_POPUP.0 | WS_VISIBLE.0) as i32;
+        assert!(is_frameless_popup_style(frameless_popup));
+        assert!(is_snap_style_eligible(frameless_popup, 0));
+        assert!(is_snap_style_eligible(frameless_popup, WS_EX_APPWINDOW.0 as i32));
+
+        // 同样是 WS_POPUP 但带 WS_EX_TRANSPARENT 的幽灵穿透浮层必须排除
+        assert!(!is_snap_style_eligible(
+            frameless_popup,
+            (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32
+        ));
+
+        // 带标题栏的常规顶层窗口保持候选资格，但加 WS_EX_TRANSPARENT 后同样排除
+        let titled_popup = (WS_POPUP.0 | WS_CAPTION.0 | WS_VISIBLE.0) as i32;
+        assert!(!is_frameless_popup_style(titled_popup));
+        assert!(is_snap_style_eligible(titled_popup, 0));
+
+        let overlapped = (WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0) as i32;
+        assert!(!is_frameless_popup_style(overlapped));
+        assert!(is_snap_style_eligible(overlapped, 0));
+        assert!(!is_snap_style_eligible(overlapped, WS_EX_TRANSPARENT.0 as i32));
     }
 }

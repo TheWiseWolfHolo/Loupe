@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 三次贝塞尔几何（EDT-3/EDT-3a）：展平、切线、分割、包围盒与点到折线距离。
+//! 三次贝塞尔几何：展平、切线、分割、包围盒与点到折线距离。
 //! 纯计算，不依赖渲染库；渲染与命中测试共用同一套展平参数，保证「看到的」与「点得到的」一致。
 
 use super::Point;
 
-/// 展平分段数（EDT-3a：命中测试把曲线展平为折线）。
+/// 展平分段数（命中测试把曲线展平为折线）。
 /// 屏幕尺度（≤4K 单屏对角线约 4400px）下最大偏差约 0.5px，弧长近似误差 < 0.1%。
 pub const SEGMENTS: usize = 24;
 
@@ -18,13 +18,22 @@ pub fn point_at(p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
     )
 }
 
-/// 终点切线方向（未归一化，EDT-3：箭头头部沿 P3−P2；P2 与 P3 重合时回退到 P3−P1）。
+/// 终点切线方向（未归一化，：箭头头部沿 P3−P2；P2 与 P3 重合时回退到 P3−P1）。
 pub fn end_tangent(c1: Point, c2: Point, p3: Point) -> Point {
     let main = Point::new(p3.x - c2.x, p3.y - c2.y);
     if main.x * main.x + main.y * main.y > 1e-6 {
         return main;
     }
     Point::new(p3.x - c1.x, p3.y - c1.y)
+}
+
+/// 起点切线方向（未归一化，指向曲线外部用于双向箭头尾部：P0−C1，重合时回退 P0−C2）。
+pub fn start_tangent(p0: Point, c1: Point, c2: Point) -> Point {
+    let main = Point::new(p0.x - c1.x, p0.y - c1.y);
+    if main.x * main.x + main.y * main.y > 1e-6 {
+        return main;
+    }
+    Point::new(p0.x - c2.x, p0.y - c2.y)
 }
 
 /// 展平为折线（含首尾，共 SEGMENTS + 1 个点）。
@@ -39,13 +48,14 @@ pub fn flatten_n(p0: Point, c1: Point, c2: Point, p3: Point, segments: usize) ->
         .collect()
 }
 
-/// 头部三角内的参数搜索精度（EDT-3a：头部只有几像素长，需比弧长近似更细）。
+/// 头部三角内的参数搜索精度（头部只有几像素长，需比弧长近似更细）。
 pub const HEAD_STEPS: usize = 96;
 
-/// 求曲线自终点往回「从头部三角外跨入三角形内」的边界参数 t（EDT-3a：线身在头部边界处截断）。
+/// 求曲线自终点往回「从头部三角外跨入三角形内」的边界参数 t（线身在头部边界处截断）。
 /// 三角形以 `base` 为底边中心、`dir` 为指向尖端的方向：
 /// `s = (p − base)·dir ∈ [0, head]`，横向偏移 `≤ half·(1 − s/head)`。
 /// 返回 None 表示曲线未进入三角形（调用方回退到弧长截断）。
+#[allow(clippy::too_many_arguments)]
 pub fn head_entry_t(
     p0: Point,
     c1: Point,
@@ -123,7 +133,28 @@ pub fn split_left(p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> [Point;
     [p0, a, d, lerp(d, e, t)]
 }
 
-/// 控制多边形（凸包）包围盒：贝塞尔曲线必落在凸包内，故可作为精确上界（EDT-3）。
+/// de Casteljau 在 t 处分割，返回右段（t..=1）的四个控制点。
+pub fn split_right(p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> [Point; 4] {
+    let a = lerp(p0, c1, t);
+    let b = lerp(c1, c2, t);
+    let c = lerp(c2, p3, t);
+    let d = lerp(a, b, t);
+    let e = lerp(b, c, t);
+    [lerp(d, e, t), e, c, p3]
+}
+
+/// 截取三次贝塞尔曲线的中间子段 `[t0, t1]`（0 <= t0 < t1 <= 1）。
+pub fn split_subcurve(p0: Point, c1: Point, c2: Point, p3: Point, t0: f32, t1: f32) -> [Point; 4] {
+    let t0 = t0.clamp(0.0, 1.0);
+    let t1 = t1.clamp(t0, 1.0);
+    let left = split_left(p0, c1, c2, p3, t1);
+    if t1 <= 1e-6 {
+        return left;
+    }
+    split_right(left[0], left[1], left[2], left[3], (t0 / t1).clamp(0.0, 1.0))
+}
+
+/// 控制多边形（凸包）包围盒：贝塞尔曲线必落在凸包内，故可作为精确上界。
 pub fn hull_bounds(p0: Point, c1: Point, c2: Point, p3: Point) -> (f32, f32, f32, f32) {
     let xs = [p0.x, c1.x, c2.x, p3.x];
     let ys = [p0.y, c1.y, c2.y, p3.y];
@@ -135,7 +166,7 @@ pub fn hull_bounds(p0: Point, c1: Point, c2: Point, p3: Point) -> (f32, f32, f32
     )
 }
 
-/// 点到折线的最短距离（EDT-3a 命中测试）。
+/// 点到折线的最短距离（命中测试）。
 pub fn dist_to_polyline(pts: &[Point], q: Point) -> f32 {
     pts.windows(2)
         .map(|w| dist_to_segment(q, w[0], w[1]))

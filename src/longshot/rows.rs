@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 行缓冲（LNG-4）：定宽、可变高的 RGBA 行队列，作为拼接画布。
-//! 用 `VecDeque<Vec<u8>>` 而非连续 `Vec<u8>`：向上滚动（LNG-10）需要频繁在头部插入，
+//! 行缓冲：定宽、可变高的 RGBA 行队列，作为拼接画布。
+//! 用 `VecDeque<Vec<u8>>` 而非连续 `Vec<u8>`：向上滚动需要频繁在头部插入，
 //! 连续缓冲每次前置都是 O(n) 拷贝（多帧累积成 O(n²)），行队列两端都是 O(1)。
 
 use std::collections::VecDeque;
 
 use tiny_skia::Pixmap;
 
-/// 定宽、可变高的行缓冲（每行 `w * 4` 字节 RGBA）。
+/// 定宽、可变高的行缓冲（每行 `w * 4` 字节 RGBA），并同步维护每行可选的二维静止遮挡位图。
 pub struct RowBuffer {
     w: u32,
     rows: VecDeque<Vec<u8>>,
+    /// 与 `rows` 长度严格同步：空 `Vec` 表示该行无任何被悬浮元素遮挡的像素块（零堆分配）。
+    occluded: VecDeque<Vec<u64>>,
 }
 
 impl RowBuffer {
@@ -18,6 +20,7 @@ impl RowBuffer {
         Self {
             w,
             rows: VecDeque::new(),
+            occluded: VecDeque::new(),
         }
     }
 
@@ -28,6 +31,70 @@ impl RowBuffer {
     /// 取第 `y` 行（调用方保证 `y < height`）。
     pub fn row(&self, y: u32) -> &[u8] {
         &self.rows[y as usize]
+    }
+
+    /// 取第 `y` 行可变切片（二维无遮挡像素修复用）。
+    pub fn row_mut(&mut self, y: u32) -> &mut [u8] {
+        &mut self.rows[y as usize]
+    }
+
+    /// 第 `y` 行是否存在待修复的静止/悬浮遮挡块。
+    #[inline]
+    pub fn row_has_occlusion(&self, y: u32) -> bool {
+        self.occluded
+            .get(y as usize)
+            .is_some_and(|w| w.iter().any(|&bits| bits != 0))
+    }
+
+    /// 整张画布是否仍有至少一行待修复的遮挡块（用于悬浮弹窗消失后立即触发收尾修复）。
+    #[inline]
+    pub fn has_any_occlusion(&self) -> bool {
+        self.occluded.iter().any(|w| !w.is_empty())
+    }
+
+    /// 取第 `y` 行的遮挡位图（空切片表示全行洁净）。
+    #[inline]
+    pub fn row_occluded(&self, y: u32) -> &[u64] {
+        self.occluded.get(y as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// 标记第 `y` 行第 `tx` 块被悬浮元素遮挡（后续滚出遮挡区后由洁净帧覆盖修复）。
+    pub fn mark_tile_occluded(&mut self, y: u32, tx: usize) {
+        let Some(words) = self.occluded.get_mut(y as usize) else {
+            return;
+        };
+        let wi = tx / 64;
+        if words.len() <= wi {
+            words.resize(wi + 1, 0);
+        }
+        words[wi] |= 1u64 << (tx % 64);
+    }
+
+    /// 清除第 `y` 行第 `tx` 块的遮挡标记；若整行已全部洁净则释放位图缓冲。
+    pub fn clear_tile_occluded(&mut self, y: u32, tx: usize) {
+        let Some(words) = self.occluded.get_mut(y as usize) else {
+            return;
+        };
+        let wi = tx / 64;
+        if let Some(slot) = words.get_mut(wi) {
+            *slot &= !(1u64 << (tx % 64));
+        }
+        if words.iter().all(|&b| b == 0) {
+            *words = Vec::new();
+        }
+    }
+
+    /// 用外部计算好的位图覆盖第 `y` 行的遮挡标记（全 0 自动归约为空 Vec）。
+    pub fn set_row_occluded(&mut self, y: u32, mut bits: Vec<u64>) {
+        let Some(slot) = self.occluded.get_mut(y as usize) else {
+            return;
+        };
+        if bits.iter().all(|&b| b == 0) {
+            *slot = Vec::new();
+        } else {
+            bits.shrink_to_fit();
+            *slot = bits;
+        }
     }
 
     fn stride(&self) -> usize {
@@ -43,10 +110,11 @@ impl RowBuffer {
                 break;
             }
             self.rows.push_back(src[off..off + s].to_vec());
+            self.occluded.push_back(Vec::new());
         }
     }
 
-    /// 把 `src` 的 `[y0, y1)` 行插入到开头（向上滚动用，LNG-10）。
+    /// 把 `src` 的 `[y0, y1)` 行插入到开头（向上滚动用）。
     /// 倒序 `push_front` 以保持 `[y0, y1)` 的原始顺序。
     pub fn prepend(&mut self, src: &[u8], y0: u32, y1: u32) {
         let s = self.stride();
@@ -56,6 +124,7 @@ impl RowBuffer {
                 continue;
             }
             self.rows.push_front(src[off..off + s].to_vec());
+            self.occluded.push_front(Vec::new());
         }
     }
 
@@ -74,6 +143,7 @@ impl RowBuffer {
             let mut row = src[off..off + s].to_vec();
             mask_row(&mut row, masks);
             self.rows.push_back(row);
+            self.occluded.push_back(Vec::new());
         }
     }
 
@@ -92,31 +162,37 @@ impl RowBuffer {
             let mut row = src[off..off + s].to_vec();
             mask_row(&mut row, masks);
             self.rows.push_front(row);
+            self.occluded.push_front(Vec::new());
         }
     }
 
-    /// 删除开头 `n` 行（固定页眉检测后从画布剔除，LNG-5）。
+    /// 删除开头 `n` 行（固定页眉检测后从画布剔除）。
     pub fn remove_top(&mut self, n: u32) {
         for _ in 0..n.min(self.height()) {
             self.rows.pop_front();
+            self.occluded.pop_front();
         }
     }
 
-    /// 删除末尾 `n` 行（固定页脚检测后从画布剔除，LNG-5）。
+    /// 删除末尾 `n` 行（固定页脚检测后从画布剔除）。
     pub fn remove_bottom(&mut self, n: u32) {
         for _ in 0..n.min(self.height()) {
             self.rows.pop_back();
+            self.occluded.pop_back();
         }
     }
 
     /// 把另一行缓冲的所有行追加到末尾（输出时拼装 页眉 + 内容 + 页脚）。
+    #[allow(dead_code)]
     pub fn append_buffer(&mut self, other: &RowBuffer) {
-        for row in &other.rows {
+        for (row, occ) in other.rows.iter().zip(other.occluded.iter()) {
             self.rows.push_back(row.clone());
+            self.occluded.push_back(occ.clone());
         }
     }
 
     /// 转为像素图（尺寸非法时返回 None）。
+    #[allow(dead_code)]
     pub fn into_pixmap(self) -> Option<Pixmap> {
         let h = self.height();
         if self.w == 0 || h == 0 {

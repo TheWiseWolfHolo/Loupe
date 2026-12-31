@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! HDR 输出枚举与画布拼装（CAP-1，issue #75）。
+//! HDR 输出枚举与画布拼装。
 //!
 //! 负责把 DXGI 输出与 DisplayConfig 的色彩状态对应起来，并提供把单个输出的帧
 //! 贴进虚拟屏画布的小工具（负坐标布局、越界裁剪）。
@@ -23,7 +23,9 @@ pub struct HdrOutput {
     pub context: ID3D11DeviceContext,
     /// 桌面矩形（物理像素，虚拟桌面坐标）。
     pub rect: windows::Win32::Foundation::RECT,
-    pub color: DisplayColorState,
+    pub rotation: windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION,
+    pub lut: Vec<u8>,
+    pub area: windows::Win32::Foundation::RECT,
 }
 
 impl HdrOutput {
@@ -35,19 +37,22 @@ impl HdrOutput {
             device,
             context,
             rect: out.rect,
-            color: out.color,
+            rotation: out.rotation,
+            lut: super::super::tonemap::encode_lut(out.color.sdr_white_nits),
+            area: out.rect,
         })
     }
 }
 
 /// 一个已连接输出（**不区分 HDR / SDR**）的矩形与色彩状态。
 ///
-/// 虚拟屏拼装需要逐个输出处理：HDR 走 DDA，SDR 走 BitBlt 补齐（issue #156）。
+/// 虚拟屏拼装需要逐个输出处理：HDR 走 DDA，SDR 走 BitBlt 补齐。
 pub struct AttachedOutput {
     pub output: IDXGIOutput6,
     /// 桌面矩形（物理像素，虚拟桌面坐标）。
     pub rect: windows::Win32::Foundation::RECT,
     pub color: DisplayColorState,
+    pub rotation: windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION,
 }
 
 /// 单个输出的抓帧结果（RGBA8）。
@@ -69,53 +74,13 @@ pub fn attached_outputs(states: &[(String, DisplayColorState)]) -> Result<Vec<At
         };
         found.push(AttachedOutput {
             output: output6.clone(),
+            rotation: desc.Rotation,
             rect,
             color,
         });
         Ok(true)
     })?;
     Ok(found)
-}
-
-/// 找与请求矩形相交的 HDR 输出（长截图区域抓取用）。
-pub fn hdr_output_intersecting(
-    states: &[(String, DisplayColorState)],
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-) -> Option<HdrOutput> {
-    let target = windows::Win32::Foundation::RECT {
-        left: x,
-        top: y,
-        right: x.saturating_add(w as i32),
-        bottom: y.saturating_add(h as i32),
-    };
-    let mut picked = None;
-    let _ = visit_attached_outputs(states, |output6, desc, color| {
-        // 只有 HDR 输出才需要 DDA，SDR 区域交给 BitBlt 更快。
-        if !color.hdr_enabled {
-            return Ok(true);
-        }
-        let r = desc.DesktopCoordinates;
-        let disjoint =
-            r.right <= target.left || r.left >= target.right || r.bottom <= target.top || r.top >= target.bottom;
-        if disjoint {
-            return Ok(true); // 继续找
-        }
-        let Ok((device, context)) = create_context(output6) else {
-            return Ok(true);
-        };
-        picked = Some(HdrOutput {
-            output: output6.clone(),
-            device,
-            context,
-            rect: r,
-            color,
-        });
-        Ok(false) // 命中即停
-    });
-    picked
 }
 
 /// 遍历所有已连接输出；回调返回 `Ok(true)` 继续、`Ok(false)` 停止、`Err` 中断。

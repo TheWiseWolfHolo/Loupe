@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 键盘 / IME 辅助（CAP-2、EDT-1·EDT-2、EDT-4、ADR 0023）：修饰键状态与 IME 组合串读取。
+//! 键盘 / IME 辅助（·）：修饰键状态与 IME 组合串读取。
 //! 从 `wndproc` 拆出，让窗口过程只留消息分发，单文件守在 300 行以内。
 //! 调用方仍按 `super::wndproc::xxx` 引用（本模块在 `wndproc/mod.rs` 里 `pub(super) use` 转出）。
 
@@ -12,22 +12,27 @@ fn key_down(vk: i32) -> bool {
     unsafe { GetKeyState(vk) as u16 & 0x8000 != 0 }
 }
 
-/// Ctrl 是否按下（Ctrl + 拖动对象本体 = 移动该对象，ADR 0023）。
+/// Ctrl 是否按下（Ctrl + 拖动对象本体 = 移动该对象）。
 pub(in crate::overlay) fn ctrl_down() -> bool {
     key_down(0x11)
 }
 
-/// Shift 是否按下（文本输入修饰键 / 绘制约束 EDT-1·EDT-2）。
+/// Shift 是否按下（文本输入修饰键 / 绘制约束·）。
 pub(in crate::overlay) fn shift_down() -> bool {
     key_down(0x10)
 }
 
-/// 空格键是否按下（按住空格拖动可移动整个选区，CAP-2）。
+/// Alt 是否按下（Alt+拖动复制对象 / 选区后临时呼出放大镜与参考线）。
+pub(in crate::overlay) fn alt_down() -> bool {
+    key_down(0x12)
+}
+
+/// 空格键是否按下（按住空格拖动可移动整个选区）。
 pub(in crate::overlay) fn space_down() -> bool {
     key_down(0x20)
 }
 
-/// Win 键是否按下（保存 / 快速保存的组合键判定用，ADR 0041：左右任一均可）。
+/// Win 键是否按下（保存 / 快速保存的组合键判定用，：左右任一均可）。
 pub(in crate::overlay) fn win_down() -> bool {
     key_down(0x5B) || key_down(0x5C)
 }
@@ -37,7 +42,7 @@ pub(in crate::overlay) fn lbutton_down() -> bool {
     key_down(0x01)
 }
 
-/// 从 IME 上下文读取组合串/结果串（UTF-16 → String，EDT-4）。
+/// 从 IME 上下文读取组合串/结果串（UTF-16 → String）。
 pub(in crate::overlay) fn ime_string(hwnd: HWND, what: IME_COMPOSITION_STRING) -> String {
     unsafe {
         use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 原生另存为对话框（OUT-2）：保存截图时自选路径、文件名与格式（PNG / JPEG / WebP）。
+//! 原生另存为对话框：保存截图时自选路径、文件名与格式（PNG / JPEG / WebP）。
 //! COM 接口，线程未初始化时先 `CoInitializeEx`（STA）；
 //! windows-rs 未导出该对话框的 CLSID，故在本地定义。
 
@@ -19,7 +19,7 @@ use windows::core::{GUID, HSTRING, PCWSTR, w};
 /// `CLSID_FileSaveDialog`。
 const CLSID_FILE_SAVE_DIALOG: GUID = GUID::from_u128(0xC0B4E2F3_BA21_4773_8DBA_335EC946EB8B);
 
-/// `CLSID_FileOpenDialog`（目录选择器，ADR 0041）。
+/// `CLSID_FileOpenDialog`（目录选择器）。
 const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
 
 /// COM 初始化守卫：`RPC_E_CHANGED_MODE` 表示线程已按其它模式初始化，不重复反初始化。
@@ -66,11 +66,12 @@ unsafe fn item_path(item: &IShellItem) -> Option<PathBuf> {
     }
 }
 
-/// 扩展名 → 筛选器索引（1 起）：PNG=1、JPEG=2、WebP=3，未知按 PNG。
+/// 扩展名 → 筛选器索引（1 起）：PNG=1、JPEG=2、WebP=3、PDF=4，未知按 PNG。
 fn filter_index(ext: &str) -> u32 {
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => 2,
         "webp" => 3,
+        "pdf" => 4,
         _ => 1,
     }
 }
@@ -100,6 +101,10 @@ pub fn pick_save_file(owner: HWND, dir: Option<&Path>, name: &str, default_ext: 
                 pszName: w!("WebP 图片（无损）"),
                 pszSpec: w!("*.webp"),
             },
+            COMDLG_FILTERSPEC {
+                pszName: w!("PDF 文档 (*.pdf)"),
+                pszSpec: w!("*.pdf"),
+            },
         ];
         let _ = dlg.SetFileTypes(&filters);
         let _ = dlg.SetFileTypeIndex(filter_index(default_ext));
@@ -115,7 +120,7 @@ pub fn pick_save_file(owner: HWND, dir: Option<&Path>, name: &str, default_ext: 
     }
 }
 
-/// 目录选择器（OUT-2 / ADR 0041）：返回用户选定的目录；取消或失败返回 `None`。
+/// 目录选择器：返回用户选定的目录；取消或失败返回 `None`。
 /// 用 `IFileOpenDialog` + `FOS_PICKFOLDERS`（Win7 起才有文件夹模式）。
 /// 已知边界：`FOS_PICKFOLDERS` 支持选文件夹本身，但不能像旧版那样「选文件夹里的某一项」，
 /// 对本需求（选保存目录）足够。
@@ -139,7 +144,7 @@ pub fn pick_folder(owner: HWND, initial: Option<&Path>) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// 上次格式 → 筛选器索引（OUT-2）：三种格式各归其位，未知按 PNG。
+    /// 上次格式 → 筛选器索引：四种格式各归其位，未知按 PNG。
     #[test]
     fn filter_index_maps_formats() {
         assert_eq!(filter_index("png"), 1);
@@ -147,6 +152,8 @@ mod tests {
         assert_eq!(filter_index("jpg"), 2);
         assert_eq!(filter_index("jpeg"), 2);
         assert_eq!(filter_index("webp"), 3);
+        assert_eq!(filter_index("pdf"), 4);
+        assert_eq!(filter_index("PDF"), 4);
         assert_eq!(filter_index("bmp"), 1, "未知扩展名回退 PNG");
     }
 }

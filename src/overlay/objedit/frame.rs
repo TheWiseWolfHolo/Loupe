@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 选中对象的编辑手柄绘制（EDT-7）：箭头 / 直线为两端点方柄，其余对象为虚线包围框 + 八向手柄。
+//! 选中对象的编辑手柄绘制：箭头 / 直线为两端点方柄，其余对象为虚线包围框 + 八向手柄。
 //! 仅屏幕显示，不进导出烘焙；手柄位置与命中判定共用 `super::handle_point` / `super::frame_of`。
-//! 尺寸基准为 100% DPI，经 `Ui` 缩放（CAP-5）。
+//! 尺寸基准为 100% DPI，经 `Ui` 缩放。
 
 use tiny_skia::{FillRule, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -17,12 +17,12 @@ use super::{ObjHandle, frame_of, handle_point, radius_handle_point};
 const HANDLE_BASE: f32 = 7.0;
 /// 圆角控制柄半径基准值（略小于方柄半边长，避免看起来像个缩放手柄）。
 const ROUND_HANDLE_BASE: f32 = 3.5;
-const ACCENT: [u8; 4] = [26, 115, 232, 255];
+const ACCENT: [u8; 4] = crate::theme::ACCENT_RGBA;
 
 /// 画选中对象的编辑手柄。
-/// 箭头（EDT-2/EDT-3）：不画包围框，只在头尾给两个方形端点手柄（拖动拉长 / 改向），
+/// 箭头：不画包围框，只在头尾给两个方形端点手柄（拖动拉长 / 改向），
 /// 曲率控制点由 `pick::draw_curve_handles` 的 1/3、2/3 圆点负责；
-/// 直线（EDT-13）：同样只在头尾给两个方形端点手柄（拖动改向 / 拉伸），不画包围框；
+/// 直线：同样只在头尾给两个方形端点手柄（拖动改向 / 拉伸），不画包围框；
 /// 其余对象：虚线包围框 + 八向缩放手柄。
 pub(in crate::overlay) fn draw_frame(pixmap: &mut Pixmap, obj: &Object, ui: Ui) {
     let handle = ui.f(HANDLE_BASE);
@@ -32,10 +32,19 @@ pub(in crate::overlay) fn draw_frame(pixmap: &mut Pixmap, obj: &Object, ui: Ui) 
         }
         return;
     }
-    if let Kind::Line { from, to } = &obj.kind {
+    if let Kind::Line { from, to, .. } = &obj.kind {
         for p in [*from, *to] {
             square_handle(pixmap, p, handle, ui);
         }
+        return;
+    }
+    if let Kind::Polyline { pts, .. } = &obj.kind {
+        for &p in pts.iter() {
+            circle_handle(pixmap, p, ui);
+        }
+        return;
+    }
+    if matches!(obj.kind, Kind::Watermark { .. }) {
         return;
     }
     let f = frame_of(obj);
@@ -53,7 +62,7 @@ pub(in crate::overlay) fn draw_frame(pixmap: &mut Pixmap, obj: &Object, ui: Ui) 
             width: ui.f(1.0),
             ..Default::default()
         };
-        pixmap.stroke_path(&path, &paint([0, 0, 0, 120]), &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint([20, 20, 19, 120]), &stroke, Transform::identity(), None);
     }
     for (a, b) in [
         ((x0, y0), (x1, y0)),
@@ -77,7 +86,7 @@ pub(in crate::overlay) fn draw_frame(pixmap: &mut Pixmap, obj: &Object, ui: Ui) 
         let (hx, hy) = handle_point(f, h);
         square_handle(pixmap, Point::new(hx, hy), handle, ui);
     }
-    // 圆角控制柄（EDT-1）：内侧右上角的小圆，与方形缩放手柄区分
+    // 圆角控制柄：内侧右上角的小圆，与方形缩放手柄区分
     if let Some((hx, hy)) = radius_handle_point(obj, ui) {
         circle_handle(pixmap, Point::new(hx, hy), ui);
     }
@@ -92,7 +101,7 @@ fn circle_handle(pixmap: &mut Pixmap, p: Point, ui: Ui) {
     };
     pixmap.fill_path(
         &path,
-        &paint([255, 255, 255, 255]),
+        &paint([250, 249, 245, 255]),
         FillRule::Winding,
         Transform::identity(),
         None,
@@ -117,7 +126,7 @@ fn square_handle(pixmap: &mut Pixmap, p: Point, size: f32, ui: Ui) {
     };
     pixmap.fill_path(
         &path,
-        &paint([255, 255, 255, 255]),
+        &paint([250, 249, 245, 255]),
         FillRule::Winding,
         Transform::identity(),
         None,

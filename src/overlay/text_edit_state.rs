@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 文本编辑状态（EDT-4）：「输入中」的纯数据与字符级编辑逻辑。
+//! 文本编辑状态：「输入中」的纯数据与字符级编辑逻辑。
 //! IME 消息的读取与提交见 `textinput`（涉及 HWND/消息循环）。
 
 use crate::editor::Point;
@@ -7,7 +7,7 @@ use crate::render;
 
 use super::geometry::SelRect;
 
-/// 输入中状态（EDT-4）。
+/// 输入中状态。
 pub(super) struct TextEdit {
     /// 文字左上角（覆盖层坐标，不含内边距）。
     pub pos: Point,
@@ -23,41 +23,50 @@ pub(super) struct TextEdit {
     pub pending_high: Option<u16>,
     /// 字号（物理像素）。
     pub font_size: f32,
-    /// 字体族名、粗体、斜体（EDT-4）。
+    /// 字体族名、粗体、斜体。
     pub font_family: std::sync::Arc<str>,
     pub bold: bool,
     pub italic: bool,
-    /// EDT-12：本次输入是在改序号标记的编号（只收数字字符，提交时写回 `n`）。
+    /// 文本卡片底框与外描边开关。
+    pub card_bg: bool,
+    pub outlined: bool,
+    /// 本次输入是在改序号标记的编号（只收数字字符，提交时写回 `n`）。
     pub number: bool,
+    /// 本次输入是在改顶层水印文字（支持 `$yyyy-MM-dd$` 等模板变量）。
+    pub watermark: bool,
 }
 
 impl TextEdit {
-    /// 渲染用字体规格（EDT-4）。
+    /// 渲染用字体规格。
     pub fn spec(&self) -> render::text::FontSpec {
         render::text::FontSpec::from_parts(&self.font_family, self.font_size, self.bold, self.italic)
     }
 
-    /// 完整显示文本（已确认 + 组合串）。
+    /// 完整显示文本（将组合串插入当前光标位置，支持文中间隔插入中文不跳到文末）。
     pub fn display(&self) -> String {
-        self.chars.iter().chain(self.comp.iter()).collect()
+        let mut out = String::with_capacity(self.chars.len() + self.comp.len());
+        let caret = self.caret.min(self.chars.len());
+        out.extend(self.chars[..caret].iter());
+        out.extend(self.comp.iter());
+        out.extend(self.chars[caret..].iter());
+        out
     }
 
-    /// 光标所在 x 偏移（相对文字左上角）：光标行内的前缀宽度；
-    /// IME 组合时光标贴在组合串末尾（组合仅在光标行内）。
+    /// 光标所在 x 偏移（相对文字左上角）：光标行内的前缀宽度 + 当前行内 IME 组合串宽度。
     pub fn caret_x(&self) -> f32 {
-        let pre: String = self.chars[..self.caret].iter().collect();
+        let caret = self.caret.min(self.chars.len());
+        let pre: String = self.chars[..caret].iter().collect();
         // 多行：只取光标所在行（最后一个换行符之后）的前缀
         let line = match pre.rsplit_once('\n') {
             Some((_, after)) => after,
             None => pre.as_str(),
         };
-        // 空行行首 x 精确为 0（measure 对空串有最小宽度保护）
         let (w, _) = if line.is_empty() {
             (0.0, 0.0)
         } else {
             render::text::measure(line, &self.spec())
         };
-        let comp_w = if self.caret == self.chars.len() {
+        let comp_w = if !self.comp.is_empty() {
             let (cw, _) = render::text::measure(&self.comp.iter().collect::<String>(), &self.spec());
             cw
         } else {
@@ -94,11 +103,11 @@ impl TextEdit {
 
     /// WM_CHAR：单个 UTF-16 码元入缓冲（补充平面字符按代理对组合）。
     pub fn push_code_unit(&mut self, unit: u16) {
-        if let Some(high) = self.pending_high.take() {
-            if let Some(c) = char::from_u32(((high as u32) << 10) + (unit as u32) + 0x10000 - (0xD800 << 10) - 0xDC00) {
-                self.insert_char(c);
-                return;
-            }
+        if let Some(high) = self.pending_high.take()
+            && let Some(c) = char::from_u32(((high as u32) << 10) + (unit as u32) + 0x10000 - (0xD800 << 10) - 0xDC00)
+        {
+            self.insert_char(c);
+            return;
         }
         if (0xD800..=0xDBFF).contains(&unit) {
             self.pending_high = Some(unit);
@@ -163,7 +172,10 @@ mod tests {
             font_family: std::sync::Arc::from(crate::editor::DEFAULT_FONT_FAMILY),
             bold: false,
             italic: false,
+            card_bg: false,
+            outlined: true,
             number: false,
+            watermark: false,
         }
     }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 选中对象的控制柄追加绘制：曲线控制点圆点 + 虚线辅助线（EDT-3）。
+//! 选中对象的控制柄追加绘制：曲线控制点圆点 + 虚线辅助线。
 //! 从 `pick` 拆出，保证单文件不超过 300 行；命中判定仍留在父模块。
 //! 只在屏幕显示层绘制，不进导出烘焙。
 
@@ -9,9 +9,9 @@ use tiny_skia::{Paint, PathBuilder, Stroke, Transform};
 use crate::editor::{Kind, Object, Point};
 
 use super::super::ui::Ui;
-use super::{ACCENT, ACCENT_B, ACCENT_G, CTRL_RADIUS_BASE};
+use super::CTRL_RADIUS_BASE;
 
-/// 选中箭头的控制柄（EDT-3）：控制点处画圆点，与端点之间用虚线辅助线连接。
+/// 选中箭头的控制柄：控制点处画圆点，与端点之间用虚线辅助线连接。
 pub(in crate::overlay) fn draw_curve_handles(pixmap: &mut Pixmap, obj: &Object, ui: Ui) {
     let (Some(cps), Kind::Arrow { from, to, .. }) = (obj.kind.control_points(), &obj.kind) else {
         return;
@@ -19,6 +19,7 @@ pub(in crate::overlay) fn draw_curve_handles(pixmap: &mut Pixmap, obj: &Object, 
     let [c1, c2] = cps;
     dashed_line(pixmap, *from, c1, ui);
     dashed_line(pixmap, c2, *to, ui);
+    let ac = crate::theme::ACCENT_RGBA;
     for p in [c1, c2] {
         let mut pb = PathBuilder::new();
         pb.push_circle(p.x, p.y, ui.f(CTRL_RADIUS_BASE));
@@ -26,10 +27,10 @@ pub(in crate::overlay) fn draw_curve_handles(pixmap: &mut Pixmap, obj: &Object, 
             continue;
         };
         let mut fill = Paint::default();
-        fill.set_color_rgba8(255, 255, 255, 255);
+        fill.set_color_rgba8(250, 249, 245, 255);
         pixmap.fill_path(&path, &fill, tiny_skia::FillRule::Winding, Transform::identity(), None);
         let mut edge = Paint::default();
-        edge.set_color_rgba8(ACCENT, ACCENT_G, ACCENT_B, 255);
+        edge.set_color_rgba8(ac[0], ac[1], ac[2], ac[3]);
         let stroke = Stroke {
             width: ui.f(1.5),
             ..Default::default()
@@ -60,7 +61,7 @@ pub(in crate::overlay) fn dashed_line(pixmap: &mut Pixmap, a: Point, b: Point, u
         return;
     };
     let mut paint = Paint::default();
-    paint.set_color_rgba8(255, 255, 255, 200);
+    paint.set_color_rgba8(250, 249, 245, 200);
     let stroke = Stroke {
         width: ui.f(1.0),
         ..Default::default()

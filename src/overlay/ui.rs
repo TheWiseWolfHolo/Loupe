@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 覆盖层 UI 缩放（CAP-5）：缩放工具栏、手柄、尺寸提示与光标，
+//! 覆盖层 UI 缩放：缩放工具栏、手柄、尺寸提示与光标，
 //! 让 4K / 200% 等高密度屏上的控件保持与 1080p 相同的物理尺寸。
 //!
 //! 覆盖层窗口横跨整个虚拟屏幕，`GetDpiForWindow` 只会返回窗口所在显示器的 DPI，
@@ -9,6 +9,7 @@
 //! - DPI 项处理「系统缩放已把界面放大」的常规场景（4K@200% → 2.0）；
 //! - 分辨率项处理「屏幕密度高但系统没缩放」的场景（4K@100% → 1.52），
 //!   此时 DPI 项只有 1.0，靠分辨率项兜底。
+//!
 //! 两项取大值不会把已经调过系统缩放的 UI 再放大一遍（4K@150% 仍是 1.5）。
 //!
 //! 任一步失败都回退 1.0，保持改动前的观感。
@@ -47,6 +48,33 @@ impl Ui {
         }
     }
 
+    /// 按屏幕物理坐标 `(x, y)` 所在显示器的 DPI 与分辨率解析缩放（混合 DPI 多屏动态重算）。
+    pub fn resolve_for_point(mode: UiScale, pt: (i32, i32)) -> Self {
+        match mode.factor() {
+            Some(f) => Self::from_scale(f),
+            None => Self::auto_at_point(pt),
+        }
+    }
+
+    /// 同时返回屏幕物理坐标所在显示器的边界矩形 `(left, top, right, bottom)` 与解析后的 `Ui`
+    /// （调用方缓存矩形后，同屏移动无需重复系统调用）。
+    pub(crate) fn monitor_rect_and_ui(mode: UiScale, pt: (i32, i32)) -> (Option<(i32, i32, i32, i32)>, Self) {
+        if let Some(f) = mode.factor() {
+            return (None, Self::from_scale(f));
+        }
+        match monitor_at_point(pt) {
+            Some(m) => (Some(m.rect), Self::from_monitor(m)),
+            None => (None, Self::from_scale(1.0)),
+        }
+    }
+
+    /// 取屏幕坐标 `(x, y)` 所在显示器的有效 DPI 缩放系数（不含分辨率补偿，适合弹出菜单 / 胶囊）。
+    pub fn dpi_scale_at_point(pt: (i32, i32)) -> f32 {
+        monitor_at_point(pt)
+            .map(|m| Self::from_dpi(m.dpi).scale())
+            .unwrap_or(1.0)
+    }
+
     /// 由显示器 DPI 换算，夹在 `[MIN_SCALE, MAX_SCALE]`。
     pub fn from_dpi(dpi: u32) -> Self {
         Self::from_scale(dpi.max(1) as f32 / BASE_DPI as f32)
@@ -77,6 +105,18 @@ impl Ui {
         let Some(m) = monitor_at_cursor() else {
             return Self::from_scale(1.0);
         };
+        Self::from_monitor(m)
+    }
+
+    /// 自动：取指定屏幕坐标所在显示器的「DPI 缩放」与「分辨率补偿」的较大值。
+    fn auto_at_point(pt: (i32, i32)) -> Self {
+        let Some(m) = monitor_at_point(pt) else {
+            return Self::from_scale(1.0);
+        };
+        Self::from_monitor(m)
+    }
+
+    fn from_monitor(m: Monitor) -> Self {
         let dpi_scale = Self::from_dpi(m.dpi).scale();
         Self::from_scale(dpi_scale.max(m.resolution_scale()))
     }
@@ -87,6 +127,7 @@ struct Monitor {
     dpi: u32,
     w: u32,
     h: u32,
+    rect: (i32, i32, i32, i32),
 }
 
 impl Monitor {
@@ -97,13 +138,10 @@ impl Monitor {
     }
 }
 
-/// 光标所在显示器的 DPI 与分辨率；任一步失败返回 None。
-fn monitor_at_cursor() -> Option<Monitor> {
+/// 指定屏幕坐标所在显示器的 DPI 与分辨率；任一步失败返回 None。
+fn monitor_at_point(pos: (i32, i32)) -> Option<Monitor> {
     unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
-            return None;
-        }
+        let pt = POINT { x: pos.0, y: pos.1 };
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if monitor.0.is_null() {
             return None;
@@ -119,9 +157,26 @@ fn monitor_at_cursor() -> Option<Monitor> {
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return None;
         }
-        let w = (info.rcMonitor.right - info.rcMonitor.left).max(1) as u32;
-        let h = (info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32;
-        Some(Monitor { dpi: dx.max(1), w, h })
+        let rc = info.rcMonitor;
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+        Some(Monitor {
+            dpi: dx.max(1),
+            w,
+            h,
+            rect: (rc.left, rc.top, rc.right, rc.bottom),
+        })
+    }
+}
+
+/// 光标所在显示器的 DPI 与分辨率；任一步失败返回 None。
+fn monitor_at_cursor() -> Option<Monitor> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        monitor_at_point((pt.x, pt.y))
     }
 }
 
@@ -155,31 +210,41 @@ mod tests {
     /// 分辨率补偿：1080p 不放大，4K 约 1.5 倍，2K 温和放大。
     #[test]
     fn resolution_scale_is_gentle() {
-        let at = |w: u32, h: u32| Monitor { dpi: 96, w, h }.resolution_scale();
+        let at = |w: u32, h: u32| {
+            Monitor {
+                dpi: 96,
+                w,
+                h,
+                rect: (0, 0, w as i32, h as i32),
+            }
+            .resolution_scale()
+        };
         assert!((at(1920, 1080) - 1.0).abs() < 0.01, "1080p 不应放大");
         let uhd = at(3840, 2160);
         assert!((1.45..1.60).contains(&uhd), "4K 应约 1.5 倍，实际 {uhd}");
         let qhd = at(2560, 1440);
         assert!((1.10..1.25).contains(&qhd), "2K 应温和放大，实际 {qhd}");
-        // 同分辨率下宽屏更宽 → 略大，但差异有限
+        // 同分辨率下宽屏更宽 -> 略大，但差异有限
         assert!(at(3440, 1440) > qhd);
     }
 
     /// 自动模式取 DPI 与分辨率两者的较大值：已调过系统缩放的屏不会被再放大一遍。
     #[test]
     fn auto_takes_max_of_dpi_and_resolution() {
-        // 4K@100%：DPI 项 1.0，分辨率项 ~1.52 → 取 1.52
+        // 4K@100%：DPI 项 1.0，分辨率项 ~1.52 -> 取 1.52
         let uhd100 = Monitor {
             dpi: 96,
             w: 3840,
             h: 2160,
+            rect: (0, 0, 3840, 2160),
         };
         assert!(uhd100.resolution_scale() > Ui::from_dpi(uhd100.dpi).scale());
-        // 4K@150%：DPI 项 1.5，分辨率项 1.52 → 取 1.52（几乎不变）
+        // 4K@150%：DPI 项 1.5，分辨率项 1.52 -> 取 1.52（几乎不变）
         let uhd150 = Monitor {
             dpi: 144,
             w: 3840,
             h: 2160,
+            rect: (0, 0, 3840, 2160),
         };
         let s = Ui::from_dpi(uhd150.dpi).scale().max(uhd150.resolution_scale());
         assert!((1.45..1.60).contains(&s), "4K@150% 不应被大幅放大，实际 {s}");
@@ -188,6 +253,7 @@ mod tests {
             dpi: 192,
             w: 3840,
             h: 2160,
+            rect: (0, 0, 3840, 2160),
         };
         assert_eq!(Ui::from_dpi(uhd200.dpi).scale(), 2.0);
         assert!(uhd200.resolution_scale() < 2.0);
@@ -196,6 +262,7 @@ mod tests {
             dpi: 144,
             w: 1920,
             h: 1080,
+            rect: (0, 0, 1920, 1080),
         };
         assert_eq!(Ui::from_dpi(fhd150.dpi).scale().max(fhd150.resolution_scale()), 1.5);
     }
@@ -208,5 +275,8 @@ mod tests {
         assert_eq!(Ui::resolve(UiScale::P100).scale(), 1.0);
         // 自动模式不会 panic（无显示器时回退 1.0，有显示器时为正数）
         assert!(Ui::resolve(UiScale::Auto).scale() >= 1.0);
+        assert_eq!(Ui::resolve_for_point(UiScale::P175, (100, 100)).scale(), 1.75);
+        assert!(Ui::resolve_for_point(UiScale::Auto, (0, 0)).scale() >= 1.0);
+        assert!(Ui::dpi_scale_at_point((0, 0)) >= 1.0);
     }
 }

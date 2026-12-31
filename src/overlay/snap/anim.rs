@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 候选框过渡动画（CAP-6 二级 / ADR 0039 §12）：小控件 → 大控件时平滑长大，而不是硬跳。
-//! 15ms × 6 ≈ 90ms（缓出），每帧只重绘「上一帧与这一帧之间」的带状区域，开销远小于整块重画。
-//! 动画状态自包含（`Anim`），`Snap` 只负责把当前帧写进候选矩形并算脏区。
+//! 候选框过渡动画（二级）：小控件到大控件平滑过渡，而不是硬跳。
+//! 10ms x 6 = 60ms（三次缓出），启动时立刻推进并绘制第 1 帧，消除起步空窗；
+//! 每帧只重绘上一帧与这一帧之间的脏区，开销远小于整块重画。
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::super::geometry::SelRect;
 
-/// 定时器周期与总帧数（15ms × 6 ≈ 90ms）。
-const TICK_MS: u32 = 15;
+/// 定时器周期与总帧数（10ms x 6 = 60ms，第 1 帧在触发当帧立刻绘制）。
+const TICK_MS: u32 = 10;
 const FRAMES: u32 = 6;
-/// 任一边位移小于它就是「没变化」，不做动画（避免轻微跳动时拖沙）。
+/// 任一边位移小于它视为无变化，不做动画，避免轻微抖动拖影。
 const MIN_STEP: i32 = 6;
 
 /// 过渡定时器 id（覆盖层线程内：悬停提示 2 / 取消提示 3 / 淡入 4 / 候选过渡 5）。
@@ -27,8 +27,7 @@ pub(super) struct Anim {
 }
 
 impl Anim {
-    /// 起一次过渡。`from` 必须是**当前显示**的矩形——动画中途换目标时若仍传原始起点，
-    /// 画面上会看到一帧回跳。
+    /// 起一次过渡。`from` 必须是当前显示的矩形，动画中途换目标时不会出现一帧回跳。
     pub(super) fn new(from: SelRect, to: SelRect) -> Self {
         Self {
             from,
@@ -38,7 +37,7 @@ impl Anim {
         }
     }
 
-    /// 终点：按下取候选前必须落到它（否则会选中一个中间尺寸）。
+    /// 终点：按下取候选前必须落到它，否则会选中一个中间尺寸。
     pub(super) fn target(&self) -> SelRect {
         self.to
     }
@@ -58,7 +57,7 @@ impl Anim {
     }
 }
 
-/// 任一边位移是否达到「值得做过渡」的门槛。
+/// 任一边位移是否达到值得做过渡的门槛。
 pub(super) fn worth_animating(from: SelRect, to: SelRect) -> bool {
     rect_delta(from, to) >= MIN_STEP
 }
@@ -76,10 +75,10 @@ fn rect_delta(a: SelRect, b: SelRect) -> i32 {
     .unwrap_or(0)
 }
 
-/// 缓出插值参数：`t ∈ (0,1)`，前快后慢。
+/// 三次缓出插值参数：`1 - (1 - t)^3`，起步干脆、收尾顺滑。
 fn ease_out(step: u32, total: u32) -> f32 {
     let t = step as f32 / total as f32;
-    1.0 - (1.0 - t) * (1.0 - t)
+    1.0 - (1.0 - t).powi(3)
 }
 
 /// 矩形插值（四边分别取整，避免累计误差）。
@@ -93,11 +92,11 @@ fn lerp_rect(a: SelRect, b: SelRect, t: f32) -> SelRect {
     }
 }
 
-/// 一次性定时器的起停。
+/// 定时器的起停。
 pub(super) fn arm_timer(hwnd: HWND, on: bool) {
     unsafe {
         if on {
-            // 同 ID 再次 SetTimer 会替换旧定时器（MSDN），无需先 Kill
+            // 同 ID 再次 SetTimer 会替换旧定时器，无需先 Kill
             let _ = SetTimer(Some(hwnd), TIMER_ID, TICK_MS, None);
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_ID);
@@ -109,7 +108,7 @@ pub(super) fn arm_timer(hwnd: HWND, on: bool) {
 mod tests {
     use super::*;
 
-    /// 过渡（ADR 0039 §12）：逐帧插值、单调长大、最后一帧正好落在目标上。
+    /// 过渡：逐帧插值、单调长大、最后一帧正好落在目标上。
     #[test]
     fn animation_walks_to_target() {
         let small = SelRect {
@@ -133,7 +132,7 @@ mod tests {
         loop {
             let (prev, next, done) = anim.advance();
             assert_eq!(prev, last, "每帧都从上一次显示的位置继续");
-            assert!(next.w >= last.w && next.h >= last.h, "应单调长大：{last:?} → {next:?}");
+            assert!(next.w >= last.w && next.h >= last.h, "应单调长大：{last:?} -> {next:?}");
             last = next;
             frames += 1;
             if done {
@@ -142,7 +141,7 @@ mod tests {
             assert!(frames < 32, "帧数必须有界");
         }
         assert_eq!(last, anim.target(), "结束时必须正好落在目标上");
-        assert_eq!(frames, FRAMES as usize, "帧数固定（每帧一条定时器消息）");
+        assert_eq!(frames, FRAMES as usize, "帧数固定（首帧即绘 + 剩余定时帧）");
     }
 
     /// 中途换目标：从当前显示位置接着走，不回跳（按下时 `finish_anim` 用到 `target`）。
@@ -173,5 +172,20 @@ mod tests {
         let (prev, ..) = next_anim.advance();
         assert_eq!(prev, mid, "新过渡应从当前显示位置开始，不能回跳到 a");
         assert_eq!(next_anim.target(), c);
+    }
+
+    /// 60ms 三次缓出参数：首帧推进干脆、全程单调递增至 1.0。
+    #[test]
+    fn cubic_ease_out_is_fast_and_monotonic() {
+        assert_eq!(TICK_MS, 10);
+        assert_eq!(FRAMES, 6);
+        let mut prev = 0.0_f32;
+        for step in 1..=FRAMES {
+            let v = ease_out(step, FRAMES);
+            assert!(v > prev, "第 {step} 帧应严格递增：{v} <= {prev}");
+            prev = v;
+        }
+        assert!(ease_out(1, FRAMES) > 0.4, "三次缓出首帧应推进超过 40%");
+        assert!((prev - 1.0).abs() < 1e-6, "末帧应准确落在 1.0");
     }
 }

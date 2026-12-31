@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 长截图调试日志（SYS-9 / ADR 0046，issue #200）：把每步状态写入
-//! `%TEMP%\airsnip\airsnip-longshot.log`，用于定位滚动/拼接链路问题（M4 排障）。
+//! 长截图调试日志：把每步状态写入
+//! `%TEMP%\loupe\loupe-longshot.log`，用于定位滚动/拼接链路问题。
 //!
-//! **日志常开，没有开关**（ADR 0046）：它每拍只有一行状态文本（几 KB，不含画面），
+//! **日志常开，没有开关**：它每拍只有一行状态文本（几 KB，不含画面），
 //! 待机不写（调用点全在长截图会话里），出问题时用户不必先想着去开什么开关。
 //! 普通用户唯一要做的动作是「打开日志文件夹」把文件发过来。
 //!
 //! 高成本的**帧抽样**（每 25 拍落一对全屏 PNG，编码几十 ms/张）只在环境变量
-//! `AIRSNIP_DEBUG` 下做（[`verbose`]）；异常时刻的帧对落盘（「画面变了但判定为静止」/
-//! 定位失败）不受它影响，见 [`dump_pair`]。
+//! `LOUPE_DEBUG` 下做（[`verbose`]）；异常时刻的帧对落盘（「画面变了但判定为静止」/
+//! 定位失败）也要求显式启用诊断。
 //!
 //! **测试里一律不写**（[`enabled`]）：拼接用例的模拟帧源会在几毫秒内跑几十拍，
-//! 不关会把真实用户的日志写成一团噪音，还会在 `%TEMP%\airsnip` 里丢一堆测试帧 PNG。
+//! 不关会把真实用户的日志写成一团噪音，还会在 `%TEMP%\loupe` 里丢一堆测试帧 PNG。
 //!
 //! 除了日志，还能在可疑时刻把两帧落成 PNG
-//! （`airsnip-longshot-<tag>-<n>-prev/new.png`），用来判断到底是画面真没动、
+//! （`loupe-longshot-<tag>-<n>-prev/new.png`），用来判断到底是画面真没动、
 //! 还是我们抓到的帧是旧的。日志与 PNG 都在同一个目录里，「打开日志文件夹」直接开它。
 
 use std::io::Write;
@@ -35,10 +35,10 @@ const MAX_DUMPS: u32 = 6;
 /// 日志体积上限：超过就轮转成 `.log.1`（覆盖更旧的一份）。
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 环境变量 `AIRSNIP_DEBUG`：只读一次（`verbose()` 在每拍上都会被调用）。
+/// 环境变量 `LOUPE_DEBUG`：只读一次（`verbose()` 在每拍上都会被调用）。
 static ENV: OnceLock<bool> = OnceLock::new();
 
-/// 日志 / 帧落盘是否启用：生产环境**常开**（ADR 0046），单元测试里关闭。
+/// 文本日志在生产环境开启，帧落盘还要求显式启用诊断。
 ///
 /// 关掉不是为了「省开销」，而是隔离——测试的模拟帧源几毫秒就能跑几十拍，
 /// 写进真实路径的结果既是噪音、又会污染用户的日志文件（实测混过 258 行）。
@@ -49,17 +49,17 @@ pub fn enabled() -> bool {
 /// 是否做高成本的采样（每 25 拍把一对帧落成 PNG）。
 ///
 /// 文本日志常开；帧 PNG 在 4K 下编码几十毫秒/张，每几秒一次会被感知为卡顿，
-/// 所以留一个环境变量台阶给开发者（普通用户复现问题靠异常帧落盘已够）。
+/// 开发时显式启用后才会写入画面。
 pub fn verbose() -> bool {
-    *ENV.get_or_init(|| std::env::var_os("AIRSNIP_DEBUG").is_some())
+    *ENV.get_or_init(|| std::env::var_os("LOUPE_DEBUG").is_some())
 }
 
-/// 日志目录名（`%TEMP%\airsnip`）。反馈文本也要报这个目录，
+/// 日志目录名（`%TEMP%\loupe`）。反馈文本也要报这个目录，
 /// 两处写一份字面量会漂。
-pub const DIR_NAME: &str = "airsnip";
+pub const DIR_NAME: &str = "loupe";
 
-/// 日志目录 `%TEMP%\airsnip`（日志与帧 PNG 都落在这里）。
-/// 不存在就建出来——否则「打开日志文件夹」会落到一个不存在的路径上。
+/// 日志目录 `%TEMP%\loupe`（日志与帧 PNG 都落在这里）。
+/// 不存在就建出来，否则「打开日志文件夹」会落到一个不存在的路径上。
 pub fn log_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(DIR_NAME);
     let _ = std::fs::create_dir_all(&dir);
@@ -67,7 +67,7 @@ pub fn log_dir() -> PathBuf {
 }
 
 fn log_path() -> PathBuf {
-    log_dir().join("airsnip-longshot.log")
+    log_dir().join("loupe-longshot.log")
 }
 
 /// 写一行日志（生产环境常开，单元测试里不写）。
@@ -96,10 +96,10 @@ pub fn log(msg: &str) {
     }
     let ts = super::window_start_ms();
     let line = format!("[{ts}] {msg}\n");
-    if let Some(s) = guard.as_mut() {
-        if s.file.write_all(line.as_bytes()).is_ok() {
-            s.bytes += line.len() as u64;
-        }
+    if let Some(s) = guard.as_mut()
+        && s.file.write_all(line.as_bytes()).is_ok()
+    {
+        s.bytes += line.len() as u64;
     }
 }
 
@@ -123,7 +123,7 @@ fn rotate(path: &Path) -> bool {
 /// 调用方只在**异常时刻**调（画面变了却判无位移 / 定位失败），或开发者打开了
 /// [`verbose`] 的每 25 拍采样；这里不再判开关。
 pub fn dump_pair(tag: &str, prev: &[u8], new: &[u8], w: u32, h: u32) {
-    if !enabled() {
+    if !enabled() || !verbose() {
         return;
     }
     let mut n = DUMPS.lock().unwrap_or_else(|p| p.into_inner());
@@ -137,15 +137,23 @@ pub fn dump_pair(tag: &str, prev: &[u8], new: &[u8], w: u32, h: u32) {
     let Some(size) = tiny_skia::IntSize::from_wh(w, h) else {
         return;
     };
-    for (name, data) in [("prev", prev), ("new", new)] {
-        if data.len() != (w as usize * h as usize * 4) {
-            continue;
-        }
-        if let Some(px) = tiny_skia::Pixmap::from_vec(data.to_vec(), size) {
-            let path = dir.join(format!("airsnip-longshot-{tag}-{seq}-{name}.png"));
-            let _ = px.save_png(&path);
-        }
-    }
+    let expected = w as usize * h as usize * 4;
+    let prev_buf = (prev.len() == expected).then(|| prev.to_vec());
+    let new_buf = (new.len() == expected).then(|| new.to_vec());
+    let tag = tag.to_string();
+    // 后台线程编码 PNG，避免异常落盘在 UI 线程阻塞 150ms 导致滚动卡顿。
+    let _ = std::thread::Builder::new()
+        .name("loupe-longshot-dump".into())
+        .spawn(move || {
+            for (name, data) in [("prev", prev_buf), ("new", new_buf)] {
+                if let Some(bytes) = data
+                    && let Some(px) = tiny_skia::Pixmap::from_vec(bytes, size)
+                {
+                    let path = dir.join(format!("loupe-longshot-{tag}-{seq}-{name}.png"));
+                    let _ = px.save_png(&path);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -154,7 +162,7 @@ mod tests {
 
     /// 临时目录下的一次性路径（按用例名区分，跑完自己清）。
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("airsnip-debug-test-{tag}"));
+        let dir = std::env::temp_dir().join(format!("loupe-debug-test-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -164,14 +172,14 @@ mod tests {
     #[test]
     fn rotate_moves_log_aside() {
         let dir = scratch("rotate");
-        let path = dir.join("airsnip-longshot.log");
+        let path = dir.join("loupe-longshot.log");
         std::fs::write(&path, b"first").unwrap();
-        std::fs::write(dir.join("airsnip-longshot.log.1"), b"stale").unwrap();
+        std::fs::write(dir.join("loupe-longshot.log.1"), b"stale").unwrap();
 
         rotate(&path);
 
         assert!(!path.exists(), "原名应被让位");
-        assert_eq!(std::fs::read(dir.join("airsnip-longshot.log.1")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.join("loupe-longshot.log.1")).unwrap(), b"first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -180,7 +188,7 @@ mod tests {
     #[test]
     fn open_starts_from_existing_size() {
         let dir = scratch("open");
-        let path = dir.join("airsnip-longshot.log");
+        let path = dir.join("loupe-longshot.log");
         std::fs::write(&path, vec![b'x'; 1024]).unwrap();
         let sink = open(&path).expect("应能追加打开");
         assert_eq!(sink.bytes, 1024);
@@ -191,16 +199,16 @@ mod tests {
     /// 开关：生产常开、测试关闭；`verbose` 只跟环境变量。
     #[test]
     fn logs_are_off_in_tests_but_on_in_production() {
-        assert!(!enabled(), "测试里不应写真实日志（会污染 %TEMP%\\airsnip）");
-        assert_eq!(verbose(), std::env::var_os("AIRSNIP_DEBUG").is_some());
+        assert!(!enabled(), "测试里不应写真实日志（会污染 %TEMP%\\loupe）");
+        assert_eq!(verbose(), std::env::var_os("LOUPE_DEBUG").is_some());
         assert_eq!(verbose(), verbose());
     }
 
-    /// 日志目录必须是 `%TEMP%\airsnip`，且调用后确实存在（「打开日志文件夹」依赖它）。
+    /// 日志目录必须是 `%TEMP%\loupe`，且调用后确实存在（「打开日志文件夹」依赖它）。
     #[test]
     fn log_dir_is_created() {
         let dir = log_dir();
         assert!(dir.is_dir(), "{}", dir.display());
-        assert_eq!(dir.file_name().unwrap(), "airsnip");
+        assert_eq!(dir.file_name().unwrap(), "loupe");
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 对象拖动、缩放、删除与层级调整（EDT-7）：鼠标位置 → 目标包围盒的换算、
+//! 对象拖动、缩放、删除与层级调整：鼠标位置 → 目标包围盒的换算、
 //! 撤销栈边界（按下 `begin` / 松手 `commit`，一次拖拽 = 一步）与脏区重绘。
 
 use crate::editor::{ArrowEnd, Bounds, Kind, Point};
@@ -9,10 +9,42 @@ use super::{ObjDrag, ObjHandle, lock_axis, radius_delta, resized, resized_aspect
 
 impl super::super::Overlay {
     /// 按下选中对象的控制柄（或对象本体）：进入拖动状态并建立撤销快照。
+    /// 按住 `Alt` 拖动对象本体时原地克隆一份新对象并拖动副本（序号对象自动递增编号，PixPin 2.4.9.6）。
     pub(in crate::overlay) fn begin_obj_drag(&mut self, index: usize, handle: ObjHandle, x: i32, y: i32) {
         let Some(obj) = self.doc.objects().get(index).cloned() else {
             return;
         };
+        let (dx, dy) = self.canvas_to_doc(x, y);
+        if handle == ObjHandle::Move
+            && crate::overlay::wndproc::alt_down()
+            && !matches!(obj.kind, Kind::Watermark { .. })
+        {
+            self.doc.begin();
+            let mut clone = obj;
+            if let Kind::Number {
+                mark: slot @ crate::editor::Badge::Num(_),
+                ..
+            } = &mut clone.kind
+            {
+                let next = crate::editor::next_number(self.doc.objects());
+                *slot = crate::editor::Badge::Num(next);
+                crate::render::text::remeasure(&mut clone.kind);
+            }
+            self.doc.push(clone.clone());
+            let new_idx = self.doc.objects().len() - 1;
+            self.set_selected(Some(new_idx));
+            self.obj_drag = Some(ObjDrag {
+                index: new_idx,
+                handle,
+                frame: clone.bounds(),
+                orig: clone,
+                px: dx,
+                py: dy,
+                moved: false,
+                cloned: true,
+            });
+            return;
+        }
         self.set_selected(Some(index));
         self.doc.begin();
         self.obj_drag = Some(ObjDrag {
@@ -20,9 +52,10 @@ impl super::super::Overlay {
             handle,
             frame: obj.bounds(),
             orig: obj,
-            px: x,
-            py: y,
+            px: dx,
+            py: dy,
             moved: false,
+            cloned: false,
         });
     }
 
@@ -35,14 +68,15 @@ impl super::super::Overlay {
         };
         let (index, handle, frame, orig, px, py, moved) =
             (d.index, d.handle, d.frame, d.orig.clone(), d.px, d.py, d.moved);
-        let Some(sel) = self.selection else {
+        let Some(sel) = self.doc_bounds() else {
             return;
         };
+        let (x, y) = self.canvas_to_doc(x, y);
         let before = self.selected_clip();
         {
             let obj = &mut self.doc.objects_mut()[index];
             match handle {
-                // 箭头端点（EDT-2）：端点跟随鼠标（限制在选区内），控制点由相似变换跟随
+                // 箭头端点：端点跟随鼠标（限制在选区内），控制点由相似变换跟随
                 ObjHandle::ArrowFrom | ObjHandle::ArrowTo => {
                     let end = if handle == ObjHandle::ArrowFrom {
                         ArrowEnd::From
@@ -50,22 +84,24 @@ impl super::super::Overlay {
                         ArrowEnd::To
                     };
                     let mut target = Point::new(x as f32, y as f32);
-                    // Shift：吸附为水平 / 垂直 / 45°（与新建箭头一致，EDT-2）
+                    // Shift：15 度角度吸附（与新建箭头一致）
                     if shift && let Kind::Arrow { from, to, .. } = &obj.kind {
                         let anchor = if handle == ObjHandle::ArrowFrom { *to } else { *from };
-                        target = crate::editor::snap_direction(anchor, target);
+                        let (sx, sy) = crate::editor::snap_angle_15((anchor.x, anchor.y), (target.x, target.y));
+                        target = Point::new(sx, sy);
                     }
                     obj.kind.move_arrow_end(end, clamp_point(sel, target));
                 }
-                // EDT-13 直线端点：拖动头 / 尾端点改向 / 拉伸（与箭头端点同款，Shift 吸附）
+                // 直线端点：拖动头 / 尾端点改向 / 拉伸（Shift 15 度吸附）
                 ObjHandle::LineFrom | ObjHandle::LineTo => {
                     let mut target = Point::new(x as f32, y as f32);
-                    if shift && let Kind::Line { from, to } = &obj.kind {
+                    if shift && let Kind::Line { from, to, .. } = &obj.kind {
                         let anchor = if handle == ObjHandle::LineFrom { *to } else { *from };
-                        target = crate::editor::snap_direction(anchor, target);
+                        let (sx, sy) = crate::editor::snap_angle_15((anchor.x, anchor.y), (target.x, target.y));
+                        target = Point::new(sx, sy);
                     }
                     let target = clamp_point(sel, target);
-                    if let Kind::Line { from, to } = &mut obj.kind {
+                    if let Kind::Line { from, to, .. } = &mut obj.kind {
                         if handle == ObjHandle::LineFrom {
                             *from = target;
                         } else {
@@ -73,7 +109,24 @@ impl super::super::Overlay {
                         }
                     }
                 }
-                // 整体移动：整框跟随鼠标增量，并限制在选区内（标注不出选区，CAP-2 约定）
+                // 折线顶点：拖动单个顶点原地改形（单步撤销；Shift 相对相邻顶点 15 度吸附）
+                ObjHandle::Vertex(vi) => {
+                    obj.kind = orig.kind.clone();
+                    let mut target = Point::new(x as f32, y as f32);
+                    if shift && let Kind::Polyline { pts, .. } = &obj.kind {
+                        let anchor = if vi > 0 {
+                            pts.get(vi - 1).copied()
+                        } else {
+                            pts.get(vi + 1).copied()
+                        };
+                        if let Some(a) = anchor {
+                            let (sx, sy) = crate::editor::snap_angle_15((a.x, a.y), (target.x, target.y));
+                            target = Point::new(sx, sy);
+                        }
+                    }
+                    obj.kind.move_polyline_vertex(vi, clamp_point(sel, target));
+                }
+                // 整体移动：整框跟随鼠标增量，并限制在选区内（标注不出选区，约定）
                 ObjHandle::Move => {
                     let (dx, dy) = (x - px, y - py);
                     // Shift：锁定到位移较大的轴
@@ -81,7 +134,7 @@ impl super::super::Overlay {
                     obj.kind = orig.kind.clone();
                     obj.kind.remap(frame, shifted_frame(frame, sel, dx, dy));
                 }
-                // 圆角控制柄（EDT-1）：朝矩形中心拖变大、朝角拖变小（控制柄代表圆弧本身）。
+                // 圆角控制柄：朝矩形中心拖变大、朝角拖变小（控制柄代表圆弧本身）。
                 // 每帧从按下时的半径重算，避免逐帧增量累积误差。
                 ObjHandle::Radius => {
                     let base = orig.kind.corner().unwrap_or(0.0);
@@ -97,7 +150,7 @@ impl super::super::Overlay {
                     };
                     obj.kind = orig.kind.clone();
                     obj.kind.remap(frame, target);
-                    // 文本：几何缩放只给出字号比例，尺寸缓存用渲染层重新测量（EDT-4）
+                    // 文本：几何缩放只给出字号比例，尺寸缓存用渲染层重新测量
                     crate::render::text::remeasure(&mut obj.kind);
                 }
             }
@@ -108,24 +161,35 @@ impl super::super::Overlay {
         }
         self.repaint_selected(before);
     }
-    /// 松开：有变化才进撤销栈（单击选中不留历史）。
+    /// 松开：有变化才进撤销栈（单击选中不留历史；Alt+拖动未位移时回滚克隆对象）。
     pub(in crate::overlay) fn end_obj_drag(&mut self) {
         let Some(d) = self.obj_drag.take() else {
             return;
         };
+        if d.cloned && !d.moved {
+            if d.index < self.doc.objects().len() {
+                self.doc.remove(d.index);
+            }
+            self.doc.commit(false);
+            self.selected = None;
+            if let Some(sel) = self.selection {
+                self.repaint(sel);
+            }
+            return;
+        }
         self.doc.commit(d.moved);
         if d.moved {
             self.repaint_toolbar();
         }
     }
 
-    /// 方向键微调选中对象（EDT-7）：`dx`/`dy` 为像素增量（1px，Shift 5px）。
+    /// 方向键微调选中对象：`dx`/`dy` 为像素增量（1px，Shift 5px）。
     /// 与拖动一致地限制在选区内；每次按键 = 一步撤销。
     pub(in crate::overlay) fn nudge_object(&mut self, dx: i32, dy: i32) {
         let Some(i) = self.selected else {
             return;
         };
-        let Some(sel) = self.selection else {
+        let Some(sel) = self.doc_bounds() else {
             return;
         };
         let before = self.selected_clip();
@@ -147,9 +211,9 @@ impl super::super::Overlay {
         }
     }
 
-    /// 工具栏样式（颜色 / 填充）实时作用于选中对象（EDT-7）。
+    /// 工具栏样式（颜色 / 填充）实时作用于选中对象。
     /// 线宽 / 字号 / 模糊半径由滚轮直接调整（见 `pick::on_mouse_wheel`）；
-    /// 圆角由对象内侧角的控制柄拖动调整（EDT-1，见 `objedit`）。
+    /// 圆角由对象内侧角的控制柄拖动调整（见 `objedit`）。
     pub(in crate::overlay) fn style_selected(&mut self) {
         let Some(i) = self.selected else {
             return;
@@ -157,16 +221,22 @@ impl super::super::Overlay {
         let color = self.current_color();
         let filled = self.filled;
         let line = self.line_style;
+        let arrow = self.arrow_style;
         let gradient = (self.color_index >= crate::editor::GRADIENT_SWATCH).then_some(self.gradient);
         let before = self.selected_clip();
         self.doc.begin();
         let changed = {
             let obj = &mut self.doc.objects_mut()[i];
             let mut changed = false;
-            // 颜色 / 渐变（EDT-7 / EDT-19）：模糊（效果）与聚光（亮度还原）不画涂色，颜色对其无意义
-            if !matches!(obj.kind, Kind::Blur { .. } | Kind::Glow { .. }) {
+            // 颜色 / 渐变：模糊（除纯色遮盖外）与聚光（亮度还原）不画涂色，颜色对其无意义
+            let colorable = !matches!(obj.kind, Kind::Glow { .. })
+                && !matches!(
+                    obj.kind,
+                    Kind::Blur { mode, .. } | Kind::BlurBrush { mode, .. } if mode != crate::editor::BlurMode::Solid
+                );
+            if colorable {
                 match gradient {
-                    // 渐变色块：只给能涂渐变的类型；文本 / 荧光笔保持纯色（它们自己的颜色不被覆盖）
+                    // 渐变色块：只给能涂渐变的类型；文本 / 荧光笔 / 水印保持纯色
                     Some(g) if super::super::annotate::style::kind_supports_gradient(&obj.kind) => {
                         let next = obj.style.with_gradient(g);
                         if obj.style != next {
@@ -174,38 +244,59 @@ impl super::super::Overlay {
                             changed = true;
                         }
                     }
-                    // 纯色块：所有能上色的对象（包括文本 / 荧光笔）都可改；
-                    // 保留原有 alpha（透明度不随颜色选择变化，EDT-1），渐变也要能改回纯色
-                    None if obj.style.color[..3] != color[..3] || obj.style.is_gradient() => {
-                        obj.style = obj.style.with_solid([color[0], color[1], color[2], obj.style.color[3]]);
+                    // 纯色块：所有能上色的对象（包括文本 / 荧光笔 / 纯色遮盖 / 水印）都可改；
+                    // 保留原有 alpha（若纯色遮盖此前为 AUTO_BG_COLOR 的 alpha=0 哨兵则还原为不透明 255）
+                    None if obj.style.color[..3] != color[..3]
+                        || obj.style.color[3] == 0
+                        || obj.style.is_gradient() =>
+                    {
+                        let alpha = if obj.style.color[3] == 0 {
+                            255
+                        } else {
+                            obj.style.color[3]
+                        };
+                        obj.style = obj.style.with_solid([color[0], color[1], color[2], alpha]);
                         changed = true;
                     }
                     _ => {}
                 }
             }
-            // 填充开关：矩形与椭圆共用（EDT-1/EDT-14），其余类型无填充概念
+            // 填充开关：矩形与椭圆共用，其余类型无填充概念
             if let Kind::Rect { filled: f, .. } | Kind::Ellipse { filled: f, .. } = &mut obj.kind
                 && *f != filled
             {
                 *f = filled;
                 changed = true;
             }
-            // 线型（EDT-18）：只给有可见描边的对象换——填充矩形 / 文本 / 效果类不描边，
+            // 线型：只给有可见描边的对象换——填充矩形 / 文本 / 效果类 / 放大镜不走虚线，
             // 改了也看不见，还会白白进一次撤销
-            if super::super::annotate::has_stroke(&obj.kind) && obj.style.line != line {
+            if !matches!(obj.kind, Kind::Loupe { .. })
+                && super::super::annotate::has_stroke(&obj.kind)
+                && obj.style.line != line
+            {
                 obj.style.line = line;
+                changed = true;
+            }
+            if matches!(obj.kind, Kind::Arrow { .. }) && obj.style.arrow != arrow {
+                obj.style.arrow = arrow;
                 changed = true;
             }
             changed
         };
         self.doc.commit(changed);
         if changed {
-            self.repaint_selected(before);
+            if matches!(self.doc.objects().get(i).map(|o| &o.kind), Some(Kind::Watermark { .. }))
+                && let Some(sel) = self.selection
+            {
+                self.repaint(expand_rect(sel, 4));
+            } else {
+                self.repaint_selected(before);
+            }
             self.repaint_toolbar();
         }
     }
 
-    /// 徽标形态作用于选中徽标（EDT-20）：只对 `Kind::Number` 生效，一次撤销。
+    /// 徽标形态作用于选中徽标：只对 `Kind::Number` 生效，一次撤销。
     /// 返回是否真的改了（调用方据此重绘）。
     pub(in crate::overlay) fn apply_mark_to_selected(&mut self, mark: crate::editor::BadgeMark) -> bool {
         let Some(i) = self.selected else {

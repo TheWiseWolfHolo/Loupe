@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 界面缩放设置项的行 ID 映射（CAP-5）：`settings::UiScale` ↔ `RowId`。
+//! 界面缩放设置项的行 ID 映射：`settings::UiScale` ↔ `RowId`。
 //! 设置项定义在 `settings`（配置持久化），这里只做面板行与选项的对应，
 //! 避免 `controls` 的模型枚举与交互/绘制各自维护一份 match。
 

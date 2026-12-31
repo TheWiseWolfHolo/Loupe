@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! HTTP 客户端（SYS-7）：用系统自带 WinHTTP，不引入 reqwest。
+//! HTTP 客户端：用系统自带 WinHTTP，不引入 reqwest。
 //!
 //! 理由：reqwest 会带进 tokio 运行时，与「待机 0% CPU、常驻内存 ≤ 15MB」红线冲突，
 //! 而这里只需要拿一份几百字节的 JSON 和一个安装包。
@@ -59,7 +59,7 @@ where
     F: FnMut(&[u8], usize, Option<usize>) -> Result<(), String>,
 {
     let (host, path) = split_url(url).ok_or_else(|| format!("不支持的下载地址：{url}"))?;
-    let agent = wide("airsnip-updater");
+    let agent = wide("loupe-updater");
     let host_w = wide(&host);
     let path_w = wide(&path);
 

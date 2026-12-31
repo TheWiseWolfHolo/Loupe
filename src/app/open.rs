@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 外部链接（M5）：用系统默认浏览器打开 URL。
-//! 用于设置面板「关于」页的项目地址与第三方许可声明入口。
+//! 外部链接辅助：设置面板「关于」页与 OCR 链接跳转共用。
 
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 /// 项目主页（设置面板「关于」页入口）。
-pub const REPO_URL: &str = "https://github.com/bd-dxg/airsnip";
+pub const REPO_URL: &str = "https://github.com/TheWiseWolfHolo/Loupe";
 
 /// 第三方组件声明（设置面板「关于」页入口，见仓库根目录 `THIRD-PARTY.md`）。
-pub const THIRD_PARTY_URL: &str = "https://github.com/bd-dxg/airsnip/blob/main/THIRD-PARTY.md";
+pub const THIRD_PARTY_URL: &str = "https://github.com/TheWiseWolfHolo/Loupe/blob/main/THIRD-PARTY.md";
 
-/// 新建反馈 issue（设置面板「关于」行「我要反馈」按钮，SYS-8）：先复制系统信息、
-/// 2 秒后打开模板选择页——反馈不一定是 bug，也可能是功能建议，所以不直达某个表单。
-pub const NEW_ISSUE_URL: &str = "https://github.com/bd-dxg/airsnip/issues/new/choose";
+/// 新建反馈 issue（设置面板「关于」页「提交 Issue」入口）。
+pub const NEW_ISSUE_URL: &str = "https://github.com/TheWiseWolfHolo/Loupe/issues/new";
 
 /// 用默认程序打开 URL（失败时静默：链接打不开不影响主流程）。
 pub fn url(url: &str) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 贴图窗口 DIB 与句柄辅助（M2b）：DIB section 创建、窗口中心、PinWindow 查表。
+//! 贴图窗口 DIB 与句柄辅助：DIB section 创建、窗口中心、PinWindow 查表。
 
 use std::mem::size_of;
 
@@ -8,7 +8,9 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, HBITMAP, HDC,
     HGDIOBJ, SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, IsWindow, SetWindowLongPtrW,
+};
 
 use super::window::PinWindow;
 
@@ -39,7 +41,11 @@ pub(super) unsafe fn create_dib(w: u32, h: u32) -> Result<(HDC, HBITMAP, *mut u8
                 return Err(format!("CreateDIBSection 失败：{e}"));
             }
         };
-        let _ = SelectObject(hdc, HGDIOBJ(bmp.0));
+        if bits.is_null() || SelectObject(hdc, HGDIOBJ(bmp.0)).0.is_null() {
+            let _ = DeleteDC(hdc);
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(bmp.into());
+            return Err("贴图位图绑定失败".into());
+        }
         Ok((hdc, bmp, bits as *mut u8))
     }
 }
@@ -53,14 +59,29 @@ pub(super) unsafe fn window_center(hwnd: HWND) -> (i32, i32) {
     }
 }
 
-/// 从窗口句柄取 PinWindow（GWLP_USERDATA 装箱指针）。窗口销毁后调用为 UB，调用方保证生命周期。
+/// 从窗口句柄取 PinWindow（GWLP_USERDATA 装箱指针）。窗口已销毁或句柄失效时返回 `None`。
 pub(super) unsafe fn pin_from(hwnd: HWND) -> Option<&'static mut PinWindow> {
     unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         if ptr == 0 {
             None
         } else {
             Some(&mut *(ptr as *mut PinWindow))
+        }
+    }
+}
+
+/// 原子摘除 `GWLP_USERDATA` 并接管 `Box<PinWindow>`（仅在 `WM_NCDESTROY` 调用，防嵌套消息 UAF）。
+pub(super) unsafe fn take_pin_box(hwnd: HWND) -> Option<Box<PinWindow>> {
+    unsafe {
+        let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if ptr == 0 {
+            None
+        } else {
+            Some(Box::from_raw(ptr as *mut PinWindow))
         }
     }
 }

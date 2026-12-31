@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 沿路径的渐变描边（EDT-19）：矩形 / 椭圆 / 手绘的描边沿**周长弧长**走色，
+//! 沿路径的渐变描边：矩形 / 椭圆 / 手绘的描边沿**周长弧长**走色，
 //! 而不是沿某个直线方向——否则水平渐变下，矩形的上边与下边在同一 x 处颜色完全相同。
 //!
 //! 做法：把路径（含虚线切分）平坦化成折线 → 按整条路径的弧长重采样成 `STEP` 长的小段 →
@@ -40,7 +40,9 @@ pub(super) fn stroke_gradient(pixmap: &mut Pixmap, path: &Path, style: &Style, t
         return;
     }
     // 先预采样一张颜色表（带缓存）：段内只查表插值，不再每段做 OKLab 转换（掉帧主因）
-    let table = super::paint::sampled_cached(g, 112);
+    let eff_alpha = style.effective_color()[3];
+    let g_eff = g.with_alpha(eff_alpha);
+    let table = super::paint::sampled_cached(&g_eff, 112);
     // 虚线 / 点划线：每段独立且要平头（Round 会让虚线看成圆点），
     // 且虚线已被 `path.dash` 切碎，不需要额外重叠。
     let cap = if style.line.is_solid() {
@@ -67,7 +69,7 @@ pub(super) fn stroke_gradient(pixmap: &mut Pixmap, path: &Path, style: &Style, t
 /// 把平坦化折线按**整条路径的弧长**重采样成 `STEP` 长的小段，回调（起点, 终点, t0, t1）。
 ///
 /// 不能按折线逐段 `ceil(len / STEP)`（至少 1 段）：曲线被细分成几十个零点几像素的点，
-/// 每段都要 `stroke_path` 一次，一条长笔迹就上千次描边（手绘第二条起卡顿的根因，EDT-19）。
+/// 每段都要 `stroke_path` 一次，一条长笔迹就上千次描边（手绘第二条起卡顿的根因）。
 fn resample(polylines: &[Vec<Point>], total: f32, mut emit: impl FnMut(Point, Point, f32, f32)) {
     let mut acc = 0.0_f32; // 当前点累计弧长
     for line in polylines {
@@ -109,7 +111,9 @@ pub(super) fn stroke_rect_edges(pixmap: &mut Pixmap, rect: (f32, f32, f32, f32),
     if per < 1.0 {
         return;
     }
-    let table = super::paint::sampled_cached(g, 112);
+    let eff_alpha = style.effective_color()[3];
+    let g_eff = g.with_alpha(eff_alpha);
+    let table = super::paint::sampled_cached(&g_eff, 112);
     // 方头端点：两端各外扩半个线宽，正好把四个角补成直角（Butt 会在角上留缺口）。
     let stroke = Stroke {
         width: style.width,

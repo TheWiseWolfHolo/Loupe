@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 对象几何变换与绘制约束（EDT-7 / EDT-1 / EDT-2）：
+//! 对象几何变换与绘制约束：
 //! 平移、按包围盒映射缩放（八向手柄），以及 Shift 绘制约束（正方形 / 方向吸附）。
 //! 纯几何运算，不依赖渲染层；文本的测量缓存由调用方用渲染层结果刷新。
 
@@ -8,7 +8,7 @@ use super::{Bounds, Kind, Point};
 /// 缩放后允许的文本字号范围（滚轮调节范围为 10–96，缩放另留余量）。
 const FONT_RANGE: (f32, f32) = (8.0, 160.0);
 
-/// 箭头端点（EDT-7 二次编辑：拖端点拉长 / 改向）。
+/// 箭头端点（二次编辑：拖端点拉长 / 改向）。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ArrowEnd {
     From,
@@ -16,7 +16,7 @@ pub enum ArrowEnd {
 }
 
 impl Kind {
-    /// 平移全部几何点（EDT-7 对象移动）。
+    /// 平移全部几何点（对象移动）。
     pub fn translate(&mut self, dx: f32, dy: f32) {
         match self {
             Kind::Rect { a, b, .. }
@@ -36,26 +36,35 @@ impl Kind {
                 *center = Point::new(center.x + dx, center.y + dy);
                 *tip = Point::new(tip.x + dx, tip.y + dy);
             }
-            // EDT-13 直线：两端点平移
-            Kind::Line { from, to } => {
+            // 直线 / 波浪线：两端点平移
+            Kind::Line { from, to, .. } => {
                 *from = Point::new(from.x + dx, from.y + dy);
                 *to = Point::new(to.x + dx, to.y + dy);
             }
-            // EDT-14 椭圆：对角两点平移
+            // 椭圆：对角两点平移
             Kind::Ellipse { a, b, .. } => {
                 *a = Point::new(a.x + dx, a.y + dy);
                 *b = Point::new(b.x + dx, b.y + dy);
             }
-            // EDT-15 手绘：逐点平移（点列 `Arc` 共享，改动时才拷贝一份，历史快照不受影响）
-            Kind::Freehand { pts } => {
+            // 手绘 / 折线 / 自由画笔：逐点平移（点列 `Arc` 共享，改动时才拷贝一份）
+            Kind::Freehand { pts }
+            | Kind::Polyline { pts, .. }
+            | Kind::HighlightBrush { pts, .. }
+            | Kind::BlurBrush { pts, .. } => {
                 for p in std::sync::Arc::make_mut(pts) {
                     *p = Point::new(p.x + dx, p.y + dy);
                 }
             }
+            // 标注放大镜：平移圆心
+            Kind::Loupe { center, .. } => {
+                *center = Point::new(center.x + dx, center.y + dy);
+            }
+            // 水印锚定到选区，本身无绝对坐标
+            Kind::Watermark { .. } => {}
         }
     }
 
-    /// 拖箭头端点（EDT-2/EDT-3 二次编辑）：端点移到 `p`，控制点按「以另一端为不动点的
+    /// 拖箭头端点（二次编辑）：端点移到 `p`，控制点按「以另一端为不动点的
     /// 相似变换」（旋转 + 等比缩放）跟随。直线箭头保持直线（控制点仍在 1/3、2/3 处），
     /// 弯曲箭头随主轴旋转缩放，不会出现剪切变形。
     pub fn move_arrow_end(&mut self, end: ArrowEnd, p: Point) {
@@ -94,7 +103,23 @@ impl Kind {
         *to = new_to;
     }
 
-    /// 按包围盒映射缩放（EDT-7 对象八向缩放）：把 `from` → `to` 的仿射映射施加到几何点。
+    /// 拖动折线的单个顶点（二次编辑）：写时拷贝更新 `pts[index]`，越界或坐标不变返回 `false`。
+    pub fn move_polyline_vertex(&mut self, index: usize, p: Point) -> bool {
+        let Kind::Polyline { pts, .. } = self else {
+            return false;
+        };
+        let v = std::sync::Arc::make_mut(pts);
+        let Some(slot) = v.get_mut(index) else {
+            return false;
+        };
+        if *slot == p {
+            return false;
+        }
+        *slot = p;
+        true
+    }
+
+    /// 按包围盒映射缩放（对象八向缩放）：把 `from` → `to` 的仿射映射施加到几何点。
     /// 两点式（矩形/高亮/模糊/聚光）两个对角点各自映射，两点顺序自然保留；
     /// 箭头四个点（含控制点）整体映射，曲线形状随包围盒同比例伸缩；
     /// 文本位置映射并按纵向比例缩放字号，`size` 缓存由调用方重测。
@@ -136,22 +161,47 @@ impl Kind {
                 *tip = map(*tip);
                 *font_size = (*font_size * sy).clamp(FONT_RANGE.0, FONT_RANGE.1);
             }
-            // EDT-13 直线：两端点各自映射
-            Kind::Line { from, to } => {
+            // 直线 / 波浪线：两端点各自映射
+            Kind::Line { from, to, .. } => {
                 *from = map(*from);
                 *to = map(*to);
             }
-            // EDT-14 椭圆：对角两点各自映射（两点顺序自然保留）
+            // 椭圆：对角两点各自映射（两点顺序自然保留）
             Kind::Ellipse { a, b, .. } => {
                 *a = map(*a);
                 *b = map(*b);
             }
-            // EDT-15 手绘：逐点按包围盒映射
-            Kind::Freehand { pts } => {
+            // 手绘与折线：逐点按包围盒映射
+            Kind::Freehand { pts } | Kind::Polyline { pts, .. } => {
                 for p in std::sync::Arc::make_mut(pts) {
                     *p = map(*p);
                 }
             }
+            // 自由画笔荧光笔：点列按包围盒映射，笔宽等比缩放
+            Kind::HighlightBrush { pts, width } => {
+                for p in std::sync::Arc::make_mut(pts) {
+                    *p = map(*p);
+                }
+                let scale = (sx.abs() + sy.abs()) * 0.5;
+                *width = (*width * scale).clamp(8.0, 72.0);
+            }
+            // 自由画笔马赛克 / 模糊 / 纯色 / 智能擦除：点列按包围盒映射，笔刷直径等比缩放并夹在 12..=96
+            Kind::BlurBrush { pts, brush_size, .. } => {
+                for p in std::sync::Arc::make_mut(pts) {
+                    *p = map(*p);
+                }
+                let scale = (sx.abs() + sy.abs()) * 0.5;
+                *brush_size = (*brush_size * scale).clamp(12.0, 96.0);
+            }
+            // 标注放大镜：圆心落到 `to` 中心，扣除原外扩余量后按新包围盒短边一半更新半径（平移时半径不变）
+            Kind::Loupe { center, radius, .. } => {
+                *center = Point::new((to.x0 + to.x1) * 0.5, (to.y0 + to.y1) * 0.5);
+                let from_half = (from.x1 - from.x0).abs().min((from.y1 - from.y0).abs()) * 0.5;
+                let pad = (from_half - *radius).max(0.0);
+                let to_half = (to.x1 - to.x0).abs().min((to.y1 - to.y0).abs()) * 0.5;
+                *radius = (to_half - pad).clamp(18.0, 320.0);
+            }
+            Kind::Watermark { .. } => {}
         }
     }
 }
@@ -180,14 +230,14 @@ fn sign(v: f32) -> f32 {
     if v < 0.0 { -1.0 } else { 1.0 }
 }
 
-/// EDT-1：Shift 约束的矩形对角点——边长取两轴位移的较大者，方向沿用鼠标所在象限。
+/// Shift 约束的矩形对角点——边长取两轴位移的较大者，方向沿用鼠标所在象限。
 pub fn square_corner(a: Point, b: Point) -> Point {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let side = dx.abs().max(dy.abs());
     Point::new(a.x + side * sign(dx), a.y + side * sign(dy))
 }
 
-/// EDT-2：Shift 约束的箭头终点——吸附到水平 / 垂直 / 45° 三个方向中最近的一个。
+/// Shift 约束的箭头终点——吸附到水平 / 垂直 / 45° 三个方向中最近的一个。
 /// 判据按两轴位移的比值：明显偏轴则吸到轴，否则吸到 45°（取两轴位移均值作为投影长度）。
 pub fn snap_direction(a: Point, b: Point) -> Point {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -200,6 +250,19 @@ pub fn snap_direction(a: Point, b: Point) -> Point {
         let t = (ax + ay) * 0.5;
         Point::new(a.x + t * sign(dx), a.y + t * sign(dy))
     }
+}
+
+/// Shift 15 度角度吸附：保持向量半径不变，将 `origin -> target` 方向吸附到最近的 15 度整数倍。
+pub fn snap_angle_15(origin: (f32, f32), target: (f32, f32)) -> (f32, f32) {
+    let dx = target.0 - origin.0;
+    let dy = target.1 - origin.1;
+    let radius = dx.hypot(dy);
+    if !radius.is_finite() || radius < 1e-6 {
+        return origin;
+    }
+    let step = std::f32::consts::PI / 12.0;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    (origin.0 + radius * snapped.cos(), origin.1 + radius * snapped.sin())
 }
 
 #[cfg(test)]
@@ -313,6 +376,8 @@ mod tests {
             font_family: std::sync::Arc::from(crate::editor::DEFAULT_FONT_FAMILY),
             bold: false,
             italic: false,
+            card_bg: false,
+            outlined: true,
             size: (40.0, 28.0),
         };
         let from2 = crate::editor::Bounds::around(0.0, 0.0, 50.0, 40.0, 0.0);
@@ -384,6 +449,8 @@ mod tests {
             mark: Badge::Num(2),
             font_size: 20.0,
             radius: 14.0,
+            style: crate::editor::BadgeStyle::FilledCircle,
+            format: crate::editor::SerialFormat::Arabic,
         };
         k.translate(5.0, -3.0);
         assert_eq!(
@@ -394,6 +461,8 @@ mod tests {
                 mark: Badge::Num(2),
                 font_size: 20.0,
                 radius: 14.0,
+                style: crate::editor::BadgeStyle::FilledCircle,
+                format: crate::editor::SerialFormat::Arabic,
             }
         );
         // 纵向放大一倍：字号随之翻倍（徽标半径由渲染层重算，不在此处）
@@ -440,5 +509,65 @@ mod tests {
         // 45° 反向
         let p = snap_direction(a, Point::new(-30.0, 30.0));
         assert_eq!(p, Point::new(-30.0, 30.0));
+    }
+
+    #[test]
+    fn snap_angle_15_snaps_all_key_angles_and_preserves_radius() {
+        let origin = (20.0f32, 30.0f32);
+        let radius = 100.0f32;
+        for &(expected_deg, input_deg) in &[
+            (0.0f32, 4.0f32),
+            (15.0, 12.0),
+            (30.0, 34.0),
+            (45.0, 42.0),
+            (90.0, 86.0),
+            (135.0, 138.0),
+            (-45.0, -49.0),
+        ] {
+            let rad = input_deg.to_radians();
+            let target = (origin.0 + radius * rad.cos(), origin.1 + radius * rad.sin());
+            let snapped = snap_angle_15(origin, target);
+            let exp_rad = expected_deg.to_radians();
+            let exp_x = origin.0 + radius * exp_rad.cos();
+            let exp_y = origin.1 + radius * exp_rad.sin();
+            assert!(
+                (snapped.0 - exp_x).abs() < 1e-3 && (snapped.1 - exp_y).abs() < 1e-3,
+                "输入 {input_deg} deg 应吸附到 {expected_deg} deg：got={snapped:?} exp=({exp_x}, {exp_y})"
+            );
+            let got_r = (snapped.0 - origin.0).hypot(snapped.1 - origin.1);
+            assert!((got_r - radius).abs() < 1e-3, "半径应保持不变：{got_r}");
+        }
+        // 零长度安全返回原点，不产生 NaN
+        assert_eq!(snap_angle_15(origin, origin), origin);
+    }
+
+    #[test]
+    fn move_polyline_vertex_updates_single_vertex_with_cow() {
+        let mut poly = Kind::Polyline {
+            pts: std::sync::Arc::new(vec![
+                Point::new(10.0, 10.0),
+                Point::new(50.0, 20.0),
+                Point::new(90.0, 10.0),
+            ]),
+            arrow: true,
+        };
+        let snapshot = poly.clone();
+        assert!(poly.move_polyline_vertex(1, Point::new(55.0, 75.0)));
+        assert!(!poly.move_polyline_vertex(1, Point::new(55.0, 75.0)), "相同坐标无变更");
+        assert!(
+            !poly.move_polyline_vertex(9, Point::new(0.0, 0.0)),
+            "越界下标应返回 false"
+        );
+
+        let Kind::Polyline { pts, .. } = &poly else {
+            panic!("应仍为折线");
+        };
+        assert_eq!(pts[0], Point::new(10.0, 10.0));
+        assert_eq!(pts[1], Point::new(55.0, 75.0));
+        assert_eq!(pts[2], Point::new(90.0, 10.0));
+        let Kind::Polyline { pts: snap_pts, .. } = &snapshot else {
+            panic!("快照应仍为折线");
+        };
+        assert_eq!(snap_pts[1], Point::new(50.0, 20.0), "撤销快照不应被写时拷贝污染");
     }
 }

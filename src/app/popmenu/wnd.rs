@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 弹出菜单窗口：创建、窗口过程与消息分发。
+//! 弹出菜单窗口：创建、窗口过程与消息分发（单击左键释放即执行，对齐标准菜单与 PixPin 交互）。
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -9,15 +9,13 @@ use windows::core::w;
 use super::draw::present;
 use super::{Ctx, WINDOW_CLASS};
 
-/// 创建无边框置顶弹出窗口（CS_DBLCLKS：双击执行菜单项）。
+/// 创建无边框置顶分层弹出窗口。
 pub(super) fn create_window(owner: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<HWND, String> {
     unsafe {
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
-            hInstance: windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
-                .unwrap_or_default()
-                .into(),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: WINDOW_CLASS,
             ..Default::default()
@@ -28,7 +26,7 @@ pub(super) fn create_window(owner: HWND, x: i32, y: i32, w: i32, h: i32) -> Resu
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             WINDOW_CLASS,
-            w!("airsnip.menu"),
+            w!("loupe.popmenu"),
             WS_POPUP,
             x,
             y,
@@ -50,7 +48,8 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
     }
     if msg == WM_DESTROY {
         unsafe {
-            let _ = PostQuitMessage(0);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
     }
@@ -64,18 +63,32 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
         )
     };
     match msg {
-        // 单击即执行（标准菜单交互）；点击菜单外关闭
+        // 按下落在卡片外直接关闭；落在卡片内更新悬停态，松开时执行
         WM_LBUTTONDOWN => {
+            let (x, y) = mouse(lparam);
+            if !ctx.in_card(x, y) {
+                ctx.close();
+            } else {
+                let hit = ctx.hit_item(x, y);
+                if hit != ctx.hover {
+                    ctx.hover = hit;
+                    present(ctx);
+                }
+            }
+            LRESULT(0)
+        }
+        // 标准单击释放即执行当前命中菜单项
+        WM_LBUTTONUP => {
             let (x, y) = mouse(lparam);
             if let Some(i) = ctx.hit_item(x, y) {
                 ctx.result = Some(ctx.items[i].id);
                 ctx.close();
-            } else {
+            } else if !ctx.in_card(x, y) {
                 ctx.close();
             }
             LRESULT(0)
         }
-        // 双击与单击一致（快速连点不产生歧义）
+        // 双击兜底与单击一致
         WM_LBUTTONDBLCLK => {
             let (x, y) = mouse(lparam);
             if let Some(i) = ctx.hit_item(x, y) {
@@ -97,14 +110,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             match wparam.0 as u32 {
                 0x1B => ctx.close(), // Esc
                 0x0D => {
-                    // Enter：执行悬停项
                     if let Some(i) = ctx.hover {
                         ctx.result = Some(ctx.items[i].id);
                         ctx.close();
                     }
                 }
                 0x26 | 0x28 => {
-                    // 上下方向键导航（悬停高亮移动）
                     let len = ctx.items.len();
                     let cur = ctx.hover.map(|i| i as i32).unwrap_or(-1);
                     let next = if wparam.0 as u32 == 0x26 {

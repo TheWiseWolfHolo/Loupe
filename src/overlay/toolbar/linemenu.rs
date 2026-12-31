@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 线型下拉（EDT-18，issue #168）：工具栏「线型」格子弹开的自绘浮层。
-//! 三行各画一段真实线型样本（下拉项**只要缩略图、不加文字**，见 ADR 0042），
+//! 线型下拉：工具栏「线型」格子弹开的自绘浮层。
+//! 三行各画一段真实线型样本（下拉项**只要缩略图、不加文字**），
 //! 当前项用强调底色标出，悬停项给底色。布局与命中走 `menu`（与徽标形态下拉共用）。
 
 use tiny_skia::Pixmap;
 
 use crate::editor::LineStyle;
 use crate::overlay::geometry::SelRect;
-use crate::overlay::shape::rounded_rect;
 use crate::overlay::ui::Ui;
+use crate::render::glass::{GlassStyle, LensStyle, render_glass_lens, render_glass_surface};
 use crate::theme::Palette;
 
 use super::line;
@@ -67,19 +67,28 @@ impl LineMenu {
     }
 }
 
-/// 绘制下拉：底板 + 三项样本；当前项填强调底色，悬停项填悬停底色。
+/// 绘制液态玻璃线型下拉：无色水晶浮层 + 抬升活动透镜。
 pub(in crate::overlay) fn render(pixmap: &mut Pixmap, menu: &LineMenu, current: LineStyle, p: &Palette) {
     let ui = menu.ui();
-    rounded_rect(pixmap, menu.menu.rect, ui.f(7.0), p.bg, Some(p.border));
+    let dark = p.bg[0] < 128;
+    render_glass_surface(
+        pixmap,
+        menu.menu.rect,
+        ui.f(13.0),
+        dark,
+        ui.scale(),
+        GlassStyle::Popover,
+    );
     for (i, style) in LineStyle::ALL.iter().enumerate() {
         let r = menu.row_rect(i);
         let active = *style == current;
         let hovered = menu.hovered(i);
-        if active || hovered {
-            let fill = if active { p.accent_soft } else { p.row_hover };
-            rounded_rect(pixmap, r, ui.f(5.0), fill, None);
+        if active {
+            render_glass_lens(pixmap, r, ui.f(7.0), dark, ui.scale(), LensStyle::Active);
+        } else if hovered {
+            render_glass_lens(pixmap, r, ui.f(7.0), dark, ui.scale(), LensStyle::Hover);
         }
-        let color = if active { p.accent } else { p.icon };
+        let color = if active { p.accent_text } else { p.icon };
         line::draw_sample(pixmap, r, *style, color, ui);
     }
 }
@@ -111,7 +120,7 @@ mod tests {
         assert_eq!(m.hit(m.rect().x - 10, m.rect().y + 4), None, "面板外不命中");
     }
 
-    /// 高 DPI 下面板整体放大（CAP-5）。
+    /// 高 DPI 下面板整体放大。
     #[test]
     fn menu_scales_with_dpi() {
         let a = LineMenu::open(btn(200, 434), bar(200, 400), 1366, 768, base());

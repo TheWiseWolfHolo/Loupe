@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 矩形几何（CAP-2）：`SelRect` 与交集/并集/外扩等运算，供选区、脏区与工具栏共用。
-//! 界面度量（信息文字块与间隔）以 1080p / 100% DPI 为基准，经 `Ui` 缩放（CAP-5）。
+//! 矩形几何：`SelRect` 与交集/并集/外扩等运算，供选区、脏区与工具栏共用。
+//! 界面度量（信息文字块与间隔）以 1080p / 100% DPI 为基准，经 `Ui` 缩放。
 
 use super::ui::Ui;
 
-/// 信息文字高度（`text_rect` 与工具栏布局共用）。
-/// 字号 16px + 上下各 6px 内缩；工具栏单行是 34，两者不强求等高。
+/// 信息胶囊高度（`text_rect` 与工具栏布局共用）。
 pub(super) fn info_text_h(ui: Ui) -> i32 {
-    ui.px(28.0)
+    ui.px(26.0)
 }
 
-/// 信息文字字号（DIP，`render::text` 的 `FontSpec::size`；`SetPixelsPerDip(1.0)` 下 1 DIP = 1 物理像素）。
-/// 原 `DEFAULT_GUI_FONT` 只有 11px，2560×1440 下偏小；22px 又太大。
+/// 信息胶囊字号（mono medium）。
 pub(super) fn info_font_size(ui: Ui) -> f32 {
-    ui.f(16.0)
+    ui.f(12.5)
 }
 
-/// 信息文字相对信息块的左侧内缩。
+/// 信息胶囊左右内缩。
 pub(super) fn info_pad_x(ui: Ui) -> i32 {
-    ui.px(6.0)
+    ui.px(9.0)
+}
+
+/// 选区顶部信息胶囊的两段读数：屏幕坐标 `x, y` 与尺寸 `w × h`（`draw_info_pill` 绘制为 `{x}, {y}   {w} × {h} px`）。
+pub(super) fn info_pill_parts(sel: SelRect, origin: (i32, i32)) -> (String, String) {
+    (
+        format!("{}, {}", sel.x + origin.0, sel.y + origin.1),
+        format!("{} × {}", sel.w, sel.h),
+    )
 }
 
 /// 信息文字/工具栏与选区的间隔。
@@ -131,12 +137,16 @@ pub(super) fn info_text_below(sel: SelRect, screen_h: i32, toolbar_h: i32, ui: U
     !(bar_below_fits || bar_above_text_fits)
 }
 
-/// 估算信息文本占位矩形（供脏区域与工具栏避让使用，宽度保守）。
+/// 估算信息胶囊占位矩形（供脏区域与工具栏避让使用，宽度保守覆盖 `{x}, {y}   {w} × {h} px` 及多屏负坐标）。
 pub(super) fn text_rect(sel: SelRect, screen_w: i32, screen_h: i32, toolbar_h: i32, ui: Ui) -> SelRect {
     let (text_h, offset, pad_x) = (info_text_h(ui), info_offset(ui), info_pad_x(ui));
-    let len = format!("{} × {}", sel.w, sel.h).chars().count() as i32;
-    // 16px Segoe UI Semibold 下「1173 × 801」实测 92px，按 10px/字符估仍偏保守。
-    let tw = (len * ui.px(10.0) + pad_x * 2 + 4).min(screen_w.max(0));
+    let len = (format!("{}, {}   {} × {} px", sel.x, sel.y, sel.w, sel.h)
+        .chars()
+        .count() as i32
+        + 6)
+    .max(24);
+    // 12.5px 等宽字体约 7.5px/字符，按 9px/字符 + 双侧内边距 + 12px 富余保守估算，避免拖选区时残影
+    let tw = (len * ui.px(9.0) + pad_x * 2 + ui.px(12.0)).min(screen_w.max(0));
     let ty = if info_text_below(sel, screen_h, toolbar_h, ui) {
         sel.y + sel.h + offset
     } else {

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 取色面板（EDT-7，issue #73）：双击工具栏色块展开的自绘取色浮层，改写该色块。
+//! 取色面板：双击工具栏色块展开的自绘取色浮层，改写该色块。
 //! 内容：色相条 + 饱和度 / 明度方块 + 快捷色块。布局 / 命中在本模块，绘制见 `paint`，
 //! 交互落在 `interact`。仿 `toolbar::fontlist`（同为主线程内自绘浮层）。
-//! 尺寸基准为 100% DPI，经 `Ui` 缩放（CAP-5）。
+//! 尺寸基准为 100% DPI，经 `Ui` 缩放。
 
 mod interact;
 mod paint;
 pub(in crate::overlay) use paint::render;
+
+use tiny_skia::Pixmap;
 
 use crate::editor::palette::{QUICK, hsv_to_rgb, rgb_to_hsv};
 use crate::overlay::geometry::{SelRect, in_rect};
@@ -22,6 +24,14 @@ const GAP_BASE: f32 = 8.0;
 const HUE_H_BASE: f32 = 14.0;
 /// 饱和度 / 明度方块高度基准值。
 const SV_H_BASE: f32 = 104.0;
+/// 透明度滑条高度基准值。
+const ALPHA_H_BASE: f32 = 14.0;
+/// 透明度百分比读数宽度基准值。
+const ALPHA_VAL_W_BASE: f32 = 34.0;
+/// 透明度滑条与读数之间的间距基准值。
+const ALPHA_GAP_BASE: f32 = 6.0;
+/// 透明度下限（与 Loupe 标注不透明度下限一致，且避免命中 alpha=0 自动底色哨兵）。
+pub(in crate::overlay) const ALPHA_MIN: f32 = 0.15;
 /// 快捷色块边长基准值。
 const SW_BASE: f32 = 24.0;
 /// 快捷色块间距基准值。
@@ -36,6 +46,8 @@ pub(in crate::overlay) enum Hit {
     Hue,
     /// 饱和度 / 明度方块。
     Sv,
+    /// 透明度滑条。
+    Alpha,
     /// 快捷色块下标。
     Quick(usize),
 }
@@ -50,7 +62,11 @@ pub(in crate::overlay) struct ColorPanel {
     sat: f32,
     /// 明度（0..1）。
     val: f32,
-    /// 正在拖动的滑块（色相 / 明度方块）；快捷色块为单击不拖动。
+    /// 不透明度（0.15..=1.0）。
+    alpha: f32,
+    /// 预生成并缓存的棋盘格底图（按滑条尺寸构造一次，逐帧绘制零重建）。
+    checker_cache: Option<Pixmap>,
+    /// 正在拖动的滑块（色相 / 明度方块 / 透明度）；快捷色块为单击不拖动。
     drag: Option<Hit>,
     /// 悬停的快捷色块下标。
     hover: Option<usize>,
@@ -68,11 +84,15 @@ impl ColorPanel {
         ui: Ui,
     ) -> Self {
         let (h, s, v) = rgb_to_hsv(color);
+        let alpha = (f32::from(color[3]) / 255.0).clamp(ALPHA_MIN, 1.0);
         let (pad, gap) = (ui.px(PAD_BASE), ui.px(GAP_BASE));
-        let (hue_h, sv_h) = (ui.px(HUE_H_BASE), ui.px(SV_H_BASE));
+        let (hue_h, sv_h, alpha_h) = (ui.px(HUE_H_BASE), ui.px(SV_H_BASE), ui.px(ALPHA_H_BASE));
         let rows = QUICK.len().div_ceil(COLS) as i32;
         let quick_h = rows * ui.px(SW_BASE) + (rows - 1) * ui.px(SW_GAP_BASE);
-        let (w, ph) = (ui.px(W_BASE), pad + hue_h + gap + sv_h + gap + quick_h + pad);
+        let (w, ph) = (
+            ui.px(W_BASE),
+            pad + hue_h + gap + sv_h + gap + alpha_h + gap + quick_h + pad,
+        );
         let margin = ui.px(4.0);
         let x = (anchor.x + (anchor.w - w) / 2).clamp(margin, (screen_w - w - margin).max(margin));
         let above = bar.y - ui.px(6.0) - ph;
@@ -81,15 +101,20 @@ impl ColorPanel {
         } else {
             (bar.y + bar.h + ui.px(6.0)).min((screen_h - ph - margin).max(margin))
         };
-        Self {
+        let mut panel = Self {
             rect: SelRect { x, y, w, h: ph },
             ui,
             hue: h,
             sat: s,
             val: v,
+            alpha,
+            checker_cache: None,
             drag: None,
             hover: None,
-        }
+        };
+        let ar = panel.alpha_rect();
+        panel.checker_cache = paint::build_checker_pixmap(ar.w.max(1) as u32, ar.h.max(1) as u32, ui);
+        panel
     }
 
     /// 界面缩放（绘制子模块读取圆角与尺寸）。
@@ -102,9 +127,21 @@ impl ColorPanel {
         (self.hue, self.sat, self.val)
     }
 
-    /// 当前颜色。
+    /// 当前不透明度（`ALPHA_MIN..=1.0`）。
+    pub(in crate::overlay) fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// 缓存的透明度棋盘格底图。
+    pub(in crate::overlay) fn checker_pixmap(&self) -> Option<&Pixmap> {
+        self.checker_cache.as_ref()
+    }
+
+    /// 当前 RGBA 颜色（含透明度通道）。
     pub(in crate::overlay) fn color(&self) -> [u8; 4] {
-        hsv_to_rgb(self.hue, self.sat, self.val)
+        let mut c = hsv_to_rgb(self.hue, self.sat, self.val);
+        c[3] = (self.alpha * 255.0).round().clamp(38.0, 255.0) as u8;
+        c
     }
 
     fn pad(&self) -> i32 {
@@ -138,12 +175,38 @@ impl ColorPanel {
         }
     }
 
+    /// 透明度滑条矩形（位于明度方块下方，右侧留出等宽百分比读数）。
+    pub(in crate::overlay) fn alpha_rect(&self) -> SelRect {
+        let sv = self.sv_rect();
+        let val_w = self.ui.px(ALPHA_VAL_W_BASE);
+        let gap = self.ui.px(ALPHA_GAP_BASE);
+        SelRect {
+            x: sv.x,
+            y: sv.y + sv.h + self.gap(),
+            w: (self.inner_w() - val_w - gap).max(self.ui.px(24.0)),
+            h: self.ui.px(ALPHA_H_BASE),
+        }
+    }
+
+    /// 透明度百分比文字区域。
+    pub(in crate::overlay) fn alpha_label_rect(&self) -> SelRect {
+        let ar = self.alpha_rect();
+        let gap = self.ui.px(ALPHA_GAP_BASE);
+        let x = ar.x + ar.w + gap;
+        SelRect {
+            x,
+            y: ar.y,
+            w: (self.rect.x + self.rect.w - self.pad() - x).max(1),
+            h: ar.h,
+        }
+    }
+
     pub(in crate::overlay) fn quick_rect(&self, i: usize) -> SelRect {
         let (sw, sg) = (self.ui.px(SW_BASE), self.ui.px(SW_GAP_BASE));
         let row_w = COLS as i32 * sw + (COLS as i32 - 1) * sg;
-        let sv = self.sv_rect();
+        let ar = self.alpha_rect();
         let x0 = self.rect.x + self.pad() + (self.inner_w() - row_w) / 2;
-        let y0 = sv.y + sv.h + self.gap();
+        let y0 = ar.y + ar.h + self.gap();
         SelRect {
             x: x0 + (i % COLS) as i32 * (sw + sg),
             y: y0 + (i / COLS) as i32 * (sw + sg),
@@ -168,19 +231,27 @@ impl ColorPanel {
         if in_rect(self.sv_rect(), x, y) {
             return Some(Hit::Sv);
         }
+        if in_rect(self.alpha_rect(), x, y) {
+            return Some(Hit::Alpha);
+        }
         (0..QUICK.len())
             .find(|&i| in_rect(self.quick_rect(i), x, y))
             .map(Hit::Quick)
     }
 
-    /// 按下：滑块开始拖动并立即取样，快捷色块直接取色。
+    /// 按下：滑块开始拖动并立即取样，快捷色块更新 RGB 并保留当前透明度。
     pub(in crate::overlay) fn press(&mut self, hit: Hit, x: i32, y: i32) {
         match hit {
-            Hit::Hue | Hit::Sv => {
+            Hit::Hue | Hit::Sv | Hit::Alpha => {
                 self.drag = Some(hit);
                 self.drag_to(x, y);
             }
-            Hit::Quick(i) => self.set_color(QUICK[i]),
+            Hit::Quick(i) => {
+                let (h, s, v) = rgb_to_hsv(QUICK[i]);
+                self.hue = h;
+                self.sat = s;
+                self.val = v;
+            }
         }
     }
 
@@ -201,6 +272,11 @@ impl ColorPanel {
                 self.sat = ((x - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
                 self.val = (1.0 - (y - r.y) as f32 / r.h.max(1) as f32).clamp(0.0, 1.0);
             }
+            Some(Hit::Alpha) => {
+                let r = self.alpha_rect();
+                let t = ((x - r.x) as f32 / r.w.max(1) as f32).clamp(0.0, 1.0);
+                self.alpha = (ALPHA_MIN + t * (1.0 - ALPHA_MIN)).clamp(ALPHA_MIN, 1.0);
+            }
             _ => {}
         }
     }
@@ -208,14 +284,6 @@ impl ColorPanel {
     /// 结束拖动。
     pub(in crate::overlay) fn end_drag(&mut self) {
         self.drag = None;
-    }
-
-    /// 用具体颜色更新 HSV（快捷色块 / 初值）。
-    pub(in crate::overlay) fn set_color(&mut self, c: [u8; 4]) {
-        let (h, s, v) = rgb_to_hsv(c);
-        self.hue = h;
-        self.sat = s;
-        self.val = v;
     }
 
     /// 更新悬停的快捷色块；返回是否变化。
@@ -265,15 +333,40 @@ mod tests {
         assert!(p2.rect.y + p2.rect.h <= sh);
     }
 
-    /// 命中：色相条 / 明度方块 / 快捷色块各归其位。
+    /// 命中：色相条 / 明度方块 / 透明度滑条 / 快捷色块各归其位。
     #[test]
     fn hit_regions_map() {
         let p = ColorPanel::open(anchor(300, 700), bar(300, 676), [142, 36, 170, 255], 1366, 768, base());
-        let (hue, sv, q0) = (p.hue_rect(), p.sv_rect(), p.quick_rect(0));
+        let (hue, sv, alpha, q0) = (p.hue_rect(), p.sv_rect(), p.alpha_rect(), p.quick_rect(0));
         assert_eq!(p.hit(hue.x + 3, hue.y + 3), Some(Hit::Hue));
         assert_eq!(p.hit(sv.x + 3, sv.y + 3), Some(Hit::Sv));
+        assert_eq!(p.hit(alpha.x + 3, alpha.y + 3), Some(Hit::Alpha));
         assert_eq!(p.hit(q0.x + 3, q0.y + 3), Some(Hit::Quick(0)));
         assert_eq!(p.hit(p.rect.x - 5, p.rect.y), None, "面板外不命中");
+        assert!(p.checker_pixmap().is_some(), "打开面板时应预先缓存棋盘格底图");
+    }
+
+    /// 透明度滑条拖拽在 15%..=100% 范围内平滑更新颜色 alpha，且缓存的棋盘格指针保持不变。
+    #[test]
+    fn alpha_drag_updates_rgba_and_keeps_cached_checkerboard() {
+        let mut p = ColorPanel::open(anchor(300, 700), bar(300, 676), [217, 119, 87, 180], 1366, 768, base());
+        let ptr_before = p.checker_pixmap().unwrap().data().as_ptr();
+        assert!((p.alpha() - 180.0 / 255.0).abs() < 0.01);
+
+        let ar = p.alpha_rect();
+        p.press(Hit::Alpha, ar.x, ar.y + ar.h / 2);
+        assert!((p.alpha() - ALPHA_MIN).abs() < 1e-4);
+        assert_eq!(p.color()[3], 38);
+
+        p.drag_to(ar.x + ar.w, ar.y + ar.h / 2);
+        assert!((p.alpha() - 1.0).abs() < 1e-4);
+        assert_eq!(p.color()[3], 255);
+
+        p.drag_to(ar.x + ar.w / 2, ar.y + ar.h / 2);
+        let mid_a = p.color()[3];
+        assert!((120..=170).contains(&mid_a), "中点 alpha 应在中间档：{mid_a}");
+        assert_eq!(p.checker_pixmap().unwrap().data().as_ptr(), ptr_before);
+        p.end_drag();
     }
 
     /// 拖动明度方块：右上角为纯色（高饱和高明度），左下角为黑 / 白。
@@ -303,7 +396,7 @@ mod tests {
         assert!((p.hsv().0 - 180.0).abs() < 5.0, "中点色相约 180：{}", p.hsv().0);
     }
 
-    /// 高 DPI 下面板与命中区同步放大（CAP-5）。
+    /// 高 DPI 下面板与命中区同步放大。
     #[test]
     fn panel_scales_with_dpi() {
         let b = ColorPanel::open(anchor(300, 700), bar(300, 676), [0, 0, 0, 255], 1366, 768, base());

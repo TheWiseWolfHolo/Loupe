@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 反馈文本排版（SYS-8）：输出**一段紧凑文本**，用于反馈 issue 的「日志与补充信息」字段。
+//! 反馈文本排版：输出**一段紧凑文本**，用于反馈 issue 的「日志与补充信息」字段。
 //!
 //! issue 模板是 GitHub issue form——版本是独立输入框、「运行环境」是复选框组，
 //! 粘贴一段带 `### 小节` 的 Markdown 既填不了输入框、也勾不上复选框（还容易被
@@ -22,7 +22,7 @@ pub fn render(info: &SystemInfo, cfg: &Config, ui_scale: f32) -> String {
 
 /// 首行：版本 + Windows 版本 + 显卡。版本放最前，方便顺手抄到「版本」字段。
 fn headline(info: &SystemInfo) -> String {
-    let mut parts = vec![format!("AirSnip v{}", env!("CARGO_PKG_VERSION"))];
+    let mut parts = vec![format!("{} v{}", crate::brand::APP_NAME, env!("CARGO_PKG_VERSION"))];
     parts.push(info.os.clone());
     if !info.gpus.is_empty() {
         parts.push(format!("显卡 {}", info.gpus.join(" / ")));
@@ -67,7 +67,7 @@ fn toggles_line(autostart: bool, cfg: &Config, ui_scale: f32) -> String {
             cfg.ui_scale.title().trim_start_matches("界面缩放·")
         ),
         format!("开机自启 {}", on_off(autostart)),
-        // 长截图日志（SYS-9 / ADR 0046）：日志常开，这里告诉对方去哪拿。
+        // 长截图日志：日志常开，这里告诉对方去哪拿。
         // 写 `%TEMP%` 而不是展开后的真实路径——后者含用户名，而这份文本刻意不带；
         // 目录名从 `debug` 取，避免两处字面量迟早漂。
         format!("长截图日志 %TEMP%\\{}", crate::longshot::debug::DIR_NAME),
@@ -167,7 +167,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
         assert!(
-            lines[0].starts_with(&format!("AirSnip v{}", env!("CARGO_PKG_VERSION"))),
+            lines[0].starts_with(&format!("Loupe v{}", env!("CARGO_PKG_VERSION"))),
             "{text}"
         );
         assert!(lines[1].starts_with("显示器："), "{text}");
@@ -228,7 +228,7 @@ mod tests {
         assert!(text.contains("双击选区空白 复制截图"), "{text}");
         assert!(text.contains("界面缩放 自动（1.00×）"), "{text}");
         assert!(text.contains("开机自启 关"), "{text}");
-        assert!(text.contains("长截图日志 %TEMP%\\airsnip"), "{text}");
+        assert!(text.contains("长截图日志 %TEMP%\\loupe"), "{text}");
 
         cfg.window_snap = false;
         cfg.control_snap = false;

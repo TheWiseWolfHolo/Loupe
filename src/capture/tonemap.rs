@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! HDR 色调映射（CAP-1，issue #75）：scRGB FP16 → 8bit sRGB。
+//! HDR 色调映射：scRGB FP16 → 8bit sRGB。
 //!
 //! Windows 开启 HDR 后，桌面合成在 scRGB（线性，1.0 == 80 nits）空间，HDR 高光可达数千 nits。
 //! 传统 GDI `BitBlt` 只能拿 8bit 降级帧，高光被压平截断（实测整屏 23% 像素爆成纯白）。
 //! 本模块把 DDA 抓回的 FP16 帧按显示器 SDR 白点归一化后编码回 sRGB，
 //! SDR 内容精确还原到 [0,1]，HDR 高光平滑压到白（不硬截断）。
 //!
-//! 映射策略经实机 A/B 验证（见 ADR 0024）：`÷SDR白点 + clip` 与屏幕观感最接近，
+//! 映射策略经实机 A/B 验证：`÷SDR白点 + clip` 与屏幕观感最接近，
 //! 与 OBS、ShareX-HDR 的输出一致。
 
 /// fp16 → f32 的查表长度（half 位模式全部 65536 种）。
@@ -66,15 +66,6 @@ pub fn encode_lut(sdr_white_nits: f32) -> Vec<u8> {
         .collect()
 }
 
-/// FP16 scRGB 帧 → RGBA8。
-///
-/// `row_pitch` 是源每行字节数（D3D11 staging 纹理常带对齐填充）；
-/// `sdr_white_nits` 取自 `DISPLAYCONFIG_SDR_WHITE_LEVEL`。
-pub fn tonemap(src: &[u8], row_pitch: usize, w: u32, h: u32, sdr_white_nits: f32) -> Vec<u8> {
-    let enc = encode_lut(sdr_white_nits);
-    tonemap_with(src, row_pitch, w, h, &enc)
-}
-
 /// 用预算好的编码表做映射（批量转换时避免重复建表）。
 pub fn tonemap_with(src: &[u8], row_pitch: usize, w: u32, h: u32, enc: &[u8]) -> Vec<u8> {
     let w_us = w as usize;
@@ -91,7 +82,6 @@ pub fn tonemap_with(src: &[u8], row_pitch: usize, w: u32, h: u32, enc: &[u8]) ->
         let src_addr = src.as_ptr() as usize;
         for start in (0..rows).step_by(chunk) {
             let end = (start + chunk).min(rows);
-            let enc = enc;
             scope.spawn(move || {
                 for y in start..end {
                     // 行起点按 pitch 偏移，长度只取有效像素（pitch 尾部是填充）
@@ -137,6 +127,15 @@ pub fn bgra_to_rgba(src: &[u8], row_pitch: usize, w: u32, h: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FP16 scRGB 帧 → RGBA8。
+    ///
+    /// `row_pitch` 是源每行字节数（D3D11 staging 纹理常带对齐填充）；
+    /// `sdr_white_nits` 取自 `DISPLAYCONFIG_SDR_WHITE_LEVEL`。
+    fn tonemap(src: &[u8], row_pitch: usize, w: u32, h: u32, sdr_white_nits: f32) -> Vec<u8> {
+        let enc = encode_lut(sdr_white_nits);
+        tonemap_with(src, row_pitch, w, h, &enc)
+    }
 
     #[test]
     fn half_conversion_matches_known_values() {
@@ -185,7 +184,7 @@ mod tests {
     fn sdr_white_maps_to_full_white() {
         // scRGB 值 = 3.5 对应 SDR 白点（280 nits）
         let scale = scrgb_scale(280.0);
-        let px = (scale as f32).to_half_bits();
+        let px = scale.to_half_bits();
         let mut src = Vec::new();
         for _ in 0..3 {
             src.extend_from_slice(&px.to_le_bytes());
@@ -201,7 +200,7 @@ mod tests {
     fn hdr_highlight_clips_to_white() {
         let scale = scrgb_scale(280.0);
         // 8 倍 SDR 白点（约 2240 nits）
-        let px = ((scale * 8.0) as f32).to_half_bits();
+        let px = (scale * 8.0).to_half_bits();
         let mut src = Vec::new();
         for _ in 0..3 {
             src.extend_from_slice(&px.to_le_bytes());
@@ -224,7 +223,7 @@ mod tests {
     #[test]
     fn row_pitch_padding_is_skipped() {
         let scale = scrgb_scale(280.0);
-        let white = (scale as f32).to_half_bits();
+        let white = scale.to_half_bits();
         // 每行 2 像素有效（16 字节），pitch 24 字节（8 字节填充填 0xFF）
         let mut src = Vec::new();
         for _ in 0..2 {
@@ -238,7 +237,7 @@ mod tests {
         }
         let out = tonemap(&src, 24, 2, 2, 280.0);
         assert_eq!(out.len(), 2 * 2 * 4);
-        for (i, px) in out.chunks_exact(4).enumerate() {
+        for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(&px[..3], &[255, 255, 255], "第 {i} 个像素被 padding 污染");
         }
     }

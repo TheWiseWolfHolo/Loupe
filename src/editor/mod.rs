@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 编辑对象模型（EDT-1/EDT-2/EDT-3/EDT-7，PRD 6.3.3）：
+//! 编辑对象模型：
 //! 底图保持不变，标注以矢量对象列表叠加；列表顺序即 z 序（越靠后越上层）。
 //! 坐标统一为覆盖层坐标系下的物理像素。
 
+mod arrow;
+mod blur;
 mod corner;
 mod curve;
 mod document;
+mod glow;
 mod gradient;
 mod hit;
 mod linestyle;
@@ -17,24 +20,32 @@ pub(crate) mod text;
 mod tool;
 mod transform;
 
+pub use arrow::{ArrowStyle, arrow_style_store, arrow_style_take};
+pub use blur::{AUTO_BG_COLOR, BlurMode, is_auto_bg_color};
 pub use curve::{
     SEGMENTS as CURVE_SEGMENTS, dist_to_polyline, end_tangent, flatten, head_entry_t, point_at, polyline_len,
-    split_left, t_at_arc_from_end,
+    split_left, split_right, split_subcurve, start_tangent, t_at_arc_from_end,
 };
 pub use document::{Document, MAX_HISTORY};
+pub use glow::{
+    DEFAULT_GLOW_OPACITY, GLOW_OPACITY_BTN_STEP, GLOW_OPACITY_RANGE, GLOW_OPACITY_WHEEL_STEP, clamp_glow_opacity,
+    effective_glow_opacity, glow_dim_k, glow_opacity_store, glow_opacity_take,
+};
 pub use gradient::{Gradient, HUE_SPAN, HUE_STEP, STOPS as GRADIENT_STOPS};
-pub use linestyle::{LineStyle, line_store, line_take};
-pub use number::{Badge, BadgeMark, badge_store, badge_take, next_number, number_arrow_start};
+pub use linestyle::{LineShape, LineStyle, line_store, line_take};
+pub use number::{
+    Badge, BadgeMark, BadgeStyle, SerialFormat, badge_store, badge_take, next_number, number_arrow_start,
+};
 pub use palette::{
     DEFAULT_COLORS, GRADIENT_SWATCH, SOLID_COUNT, SWATCH_COUNT, color_index_store, color_index_take, colors_store,
     colors_take,
 };
-pub use style::Style;
+pub use style::{OPACITY_RANGE, Style};
 pub use tool::{
-    DEFAULT_BLUR_RADIUS, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE, DEFAULT_LINE_WIDTH, DEFAULT_NUMBER_FONT_SIZE,
-    FONT_SIZE_RANGE, Mode, Tool,
+    DEFAULT_BLUR_RADIUS, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE, DEFAULT_LINE_WIDTH, DEFAULT_LOUPE_ZOOM,
+    DEFAULT_NUMBER_FONT_SIZE, FONT_SIZE_RANGE, LOUPE_ZOOM_RANGE, LOUPE_ZOOM_STEP, Mode, Tool,
 };
-pub use transform::{ArrowEnd, scale_factors, snap_direction, square_corner};
+pub use transform::{ArrowEnd, scale_factors, snap_angle_15, snap_direction, square_corner};
 
 use std::sync::Arc;
 
@@ -71,25 +82,26 @@ impl Bounds {
     }
 }
 
-/// 对象几何（EDT-1 矩形 / EDT-2 直线箭头 / EDT-3 曲线箭头 / EDT-4 文本 / EDT-5 模糊 / EDT-6 高亮）。
+/// 对象几何（矩形 /直线箭头 /曲线箭头 /文本 /模糊 /高亮）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// EDT-1 矩形：对角两点；`radius` 圆角半径；`filled` 是否填充（描边始终绘制）。
+    /// 矩形：对角两点；`radius` 圆角半径；`filled` 是否填充（描边始终绘制）。
     Rect {
         a: Point,
         b: Point,
         radius: f32,
         filled: bool,
     },
-    /// EDT-2/EDT-3 箭头：尾部 `from` → 尖端 `to`，三次贝塞尔控制点 `c1`/`c2`。
+    /// 箭头：尾部 `from` → 尖端 `to`，三次贝塞尔控制点 `c1`/`c2`。
     Arrow {
         from: Point,
         c1: Point,
         c2: Point,
         to: Point,
     },
-    /// EDT-4 文本：`pos` 为文字左上角；`text` 为内容（共享字符串，保持对象 Clone）；
+    /// 文本：`pos` 为文字左上角；`text` 为内容（共享字符串，保持对象 Clone）；
     /// `font_size` 字号（物理像素）；`font_family` 字体族名；`bold`/`italic` 粗体与斜体；
+    /// `card_bg` 卡片底框开关；`outlined` 高对比外描边开关；
     /// `size` 为测量缓存（文字宽高，不含内边距），由渲染层测量后写入。
     Text {
         pos: Point,
@@ -98,24 +110,30 @@ pub enum Kind {
         font_family: std::sync::Arc<str>,
         bold: bool,
         italic: bool,
+        card_bg: bool,
+        outlined: bool,
         size: (f32, f32),
     },
-    /// EDT-6 高亮：对角两点，荧光笔效果（半透明色块 + Multiply 混合，不遮挡文字）；
+    /// 高亮：对角两点，荧光笔效果（半透明色块 + Multiply 混合，不遮挡文字）；
     /// `corner` 圆角半径（与矩形同一套手柄，0 = 直角）。
     Highlight { a: Point, b: Point, corner: f32 },
-    /// EDT-5 高斯模糊：对角两点，`radius` 为模糊**强度**（由滚轮调），
-    /// `corner` 为圆角半径（勿混用命名，见 `editor::corner`）。
+    /// 自由画笔荧光笔：平滑笔迹 + Multiply 混合，不遮挡底图文字。
+    HighlightBrush { pts: Arc<Vec<Point>>, width: f32 },
+    /// 模糊 / 马赛克 / 纯色遮挡 / 智能擦除：对角两点，`radius` 为模糊强度或马赛克块边长，
+    /// `corner` 为圆角半径（勿混用命名，见 `editor::corner`），`mode` 区分四种渲染子模式。
     Blur {
         a: Point,
         b: Point,
         radius: f32,
         corner: f32,
+        mode: BlurMode,
     },
     /// 高亮（聚光效果，与荧光笔是两种功能）：对角两点 + `corner` 圆角半径。
     /// 选区其余部分暗化、该区域显示原图亮度，详见渲染层说明。
     Glow { a: Point, b: Point, corner: f32 },
-    /// EDT-12 序号标记 / EDT-20 徽标：`center` 为徽标圆心（按下点），`tip` 为引线箭头尖端
-    /// （拖动终点）；`mark` 为徽标内容（编号 / 对勾 / 叉号），`font_size` 为内容字号（滚轮连续调）。
+    /// 序号标记 /徽标：`center` 为徽标圆心（按下点），`tip` 为引线箭头尖端
+    /// （拖动终点）；`mark` 为徽标内容（编号 / 对勾 / 叉号），`font_size` 为内容字号（滚轮连续调）；
+    /// `style` 为 5 种外观样式，`format` 为 5 种序号格式。
     /// `radius` 为徽标圆半径：由渲染层按字号与内容测量后写入（与 `Kind::Text::size` 同源约定）。
     Number {
         center: Point,
@@ -123,23 +141,46 @@ pub enum Kind {
         mark: Badge,
         font_size: f32,
         radius: f32,
+        style: BadgeStyle,
+        format: SerialFormat,
     },
-    /// EDT-13 直线：无箭头的纯线段，`from` → `to` 两端点。
+    /// 直线 / 波浪线：无箭头的线段，`from` → `to` 两端点，`wavy` 为正弦波浪线开关。
     /// Shift 绘制约束为水平 / 垂直 / 45°（见 `transform::snap_direction`）。
-    Line { from: Point, to: Point },
-    /// EDT-14 椭圆：外接矩形对角两点 `a`/`b`；`filled` 是否填充（与矩形同套路，
+    Line { from: Point, to: Point, wavy: bool },
+    /// 连续多顶点折线：`pts` 为有序顶点，`arrow` 控制是否在末端绘制实心箭头（绘制中 Tab 切换）。
+    Polyline { pts: Arc<Vec<Point>>, arrow: bool },
+    /// 椭圆：外接矩形对角两点 `a`/`b`；`filled` 是否填充（与矩形同套路，
     /// Shift 绘制约束为正方形外接矩形 → 正圆，见 `transform::square_corner`）。
     Ellipse { a: Point, b: Point, filled: bool },
-    /// EDT-15 手绘自由笔画：原始折线点列（拖动时按最小间距采样），
+    /// 手绘自由笔画：原始折线点列（拖动时按最小间距采样），
     /// 渲染层用「相邻点中点 + 二次贝塞尔」平滑；命中测试直接按折线距离。
     ///
     /// 点列用 `Arc` 共享：撤销栈是整份对象列表的快照（`Document`），长笔画若独占
     /// 一份点列，100 层历史会让内存随笔画长度线性膨胀。共享后只有被编辑的那一笔深拷贝。
     Freehand { pts: Arc<Vec<Point>> },
+    /// 自由画笔马赛克 / 高斯模糊 / 纯色 / 智能擦除：点列用 `Arc` 共享（同 `Freehand`），
+    /// `brush_size` 为笔刷直径，`radius` 为马赛克块尺寸或模糊半径，`mode` 区分渲染模式。
+    BlurBrush {
+        pts: Arc<Vec<Point>>,
+        brush_size: f32,
+        radius: f32,
+        mode: BlurMode,
+    },
+    /// 标注放大镜：`center` 为圆心，`radius` 为镜头半径，`zoom` 为放大倍率（1.5..=4.0）。
+    Loupe { center: Point, radius: f32, zoom: f32 },
+    /// 顶层水印标注：支持平铺与七点锚位，始终在第二遍绘制于最顶层，不受马赛克/模糊与橡皮擦拖扫影响。
+    Watermark {
+        text: Arc<str>,
+        tiled: bool,
+        anchor: crate::render::watermark::WatermarkAnchor,
+        opacity: f32,
+        font_size: f32,
+        outlined: bool,
+    },
 }
 
 impl Kind {
-    /// 直线箭头：控制点取起点→终点的 1/3、2/3 处（EDT-3 控制柄初始位置）。
+    /// 直线箭头：控制点取起点→终点的 1/3、2/3 处（控制柄初始位置）。
     pub fn arrow(from: Point, to: Point) -> Self {
         Kind::Arrow {
             from,
@@ -156,16 +197,21 @@ impl Kind {
             Kind::Rect { .. }
             | Kind::Text { .. }
             | Kind::Highlight { .. }
+            | Kind::HighlightBrush { .. }
             | Kind::Blur { .. }
             | Kind::Glow { .. }
             | Kind::Number { .. }
             | Kind::Line { .. }
+            | Kind::Polyline { .. }
             | Kind::Ellipse { .. }
-            | Kind::Freehand { .. } => None,
+            | Kind::Freehand { .. }
+            | Kind::BlurBrush { .. }
+            | Kind::Loupe { .. }
+            | Kind::Watermark { .. } => None,
         }
     }
 
-    /// 拖动控制柄（EDT-3）；`index` 为 0（尾部侧）或 1（头部侧）。
+    /// 拖动控制柄；`index` 为 0（尾部侧）或 1（头部侧）。
     pub fn set_control(&mut self, index: usize, p: Point) {
         if let Kind::Arrow { c1, c2, .. } = self {
             match index {
@@ -175,7 +221,7 @@ impl Kind {
         }
     }
 
-    /// 双击控制柄恢复直线（EDT-3）；返回是否发生变化。
+    /// 双击控制柄恢复直线；返回是否发生变化。
     pub fn reset_curve(&mut self) -> bool {
         let Kind::Arrow { from, to, .. } = self else {
             return false;
@@ -194,8 +240,8 @@ impl Kind {
         match self {
             Kind::Rect { a, b, .. } => Bounds::around(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y), half),
             Kind::Arrow { from, c1, c2, to } => {
-                // 曲线必落在控制点凸包内，故取凸包包围盒（精确上界）再补头部尺寸
-                let pad = half.max(arrow_head_len(style.width) * 0.5);
+                // 曲线必落在控制点凸包内，故取凸包包围盒（精确上界）再补头部尺寸（兼顾锥形镖翼与双向尾翼）
+                let pad = half.max(arrow_head_len(style.width) * 0.7);
                 let (x0, y0, x1, y1) = curve::hull_bounds(*from, *c1, *c2, *to);
                 Bounds::around(x0, y0, x1, y1, pad)
             }
@@ -203,44 +249,82 @@ impl Kind {
             Kind::Highlight { a, b, .. } | Kind::Blur { a, b, .. } | Kind::Glow { a, b, .. } => {
                 Bounds::around(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y), 1.0)
             }
-            // EDT-12 序号标记：徽标圆与引线箭头的并集（几何见 `number`）
+            // 序号标记：徽标圆与引线箭头的并集（几何见 `number`）
             Kind::Number {
                 center, tip, radius, ..
             } => number::bounds(*center, *tip, *radius, style),
-            // 文本：范围由测量缓存决定（EDT-4），padding 随字号缩放
+            // 文本：范围由测量缓存决定，padding 随字号缩放
             Kind::Text {
                 pos, size, font_size, ..
             } => text::bounds(*pos, *size, *font_size),
-            // EDT-13 直线：两端点外扩线宽一半（无箭头头部余量）
-            Kind::Line { from, to } => Bounds::around(
-                from.x.min(to.x),
-                from.y.min(to.y),
-                from.x.max(to.x),
-                from.y.max(to.y),
-                half,
-            ),
-            // EDT-14 椭圆：外接矩形外扩线宽一半
-            Kind::Ellipse { a, b, .. } => Bounds::around(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y), half),
-            // EDT-15 手绘：点列包围盒外扩线宽一半
-            Kind::Freehand { pts } => {
-                let mut x0 = f32::INFINITY;
-                let mut y0 = f32::INFINITY;
-                let mut x1 = f32::NEG_INFINITY;
-                let mut y1 = f32::NEG_INFINITY;
-                for p in pts.iter() {
-                    x0 = x0.min(p.x);
-                    y0 = y0.min(p.y);
-                    x1 = x1.max(p.x);
-                    y1 = y1.max(p.y);
-                }
-                if x1 < x0 || y1 < y0 {
-                    // 空点列（不应发生，防退化）：给 1px 兜底
-                    Bounds::around(0.0, 0.0, 1.0, 1.0, half)
+            // 直线 / 波浪线：波浪线额外外扩波幅余量
+            Kind::Line { from, to, wavy } => {
+                let extra = if *wavy {
+                    (style.width * 1.15).clamp(3.0, 10.0)
                 } else {
-                    Bounds::around(x0, y0, x1, y1, half)
+                    0.0
+                };
+                Bounds::around(
+                    from.x.min(to.x),
+                    from.y.min(to.y),
+                    from.x.max(to.x),
+                    from.y.max(to.y),
+                    half + extra,
+                )
+            }
+            // 多顶点折线：点列包围盒外扩线宽（带箭头时含箭头头部余量）
+            Kind::Polyline { pts, arrow } => {
+                let pad = if *arrow {
+                    half.max(arrow_head_len(style.width) * 0.7)
+                } else {
+                    half
+                };
+                polyline_bounds(pts, pad)
+            }
+            // 椭圆：外接矩形外扩线宽一半
+            Kind::Ellipse { a, b, .. } => Bounds::around(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y), half),
+            // 手绘：点列包围盒外扩线宽一半
+            Kind::Freehand { pts } => polyline_bounds(pts, half),
+            // 自由画笔荧光笔：点列包围盒外扩笔宽一半
+            Kind::HighlightBrush { pts, width } => polyline_bounds(pts, *width * 0.5 + 2.0),
+            // 画笔打码：点列包围盒外扩笔刷半径 + 2px
+            Kind::BlurBrush { pts, brush_size, .. } => polyline_bounds(pts, *brush_size * 0.5 + 2.0),
+            // 标注放大镜：外扩描边一半与柔和投影余量（8px）
+            Kind::Loupe { center, radius, .. } => {
+                let r = *radius + style.width * 0.5 + 8.0;
+                Bounds {
+                    x0: center.x - r,
+                    y0: center.y - r,
+                    x1: center.x + r,
+                    y1: center.y + r,
                 }
             }
+            // 水印覆盖选区/画布，由渲染第二遍独立处理
+            Kind::Watermark { .. } => Bounds {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+            },
         }
+    }
+}
+
+fn polyline_bounds(pts: &[Point], pad: f32) -> Bounds {
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for p in pts {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    if x1 < x0 || y1 < y0 {
+        Bounds::around(0.0, 0.0, 1.0, 1.0, pad)
+    } else {
+        Bounds::around(x0, y0, x1, y1, pad)
     }
 }
 
@@ -248,7 +332,7 @@ fn lerp(a: Point, b: Point, t: f32) -> Point {
     Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
-/// 箭头头部长度（EDT-2：随线宽缩放，并保证最小可见尺寸）。
+/// 箭头头部长度（随线宽缩放，并保证最小可见尺寸）。
 pub fn arrow_head_len(width: f32) -> f32 {
     (width * 4.0).max(10.0)
 }
@@ -261,7 +345,7 @@ pub struct Object {
 }
 
 impl Object {
-    /// 一个标注对象是否命中点 `q`（容差含半个线宽，EDT-3a/EDT-7）。
+    /// 一个标注对象是否命中点 `q`（容差含半个线宽）。
     pub fn hit(&self, q: Point, tol: f32) -> bool {
         self.kind.hit(q, tol + self.style.width * 0.5)
     }
@@ -448,6 +532,8 @@ mod tests {
                 font_family: std::sync::Arc::from(DEFAULT_FONT_FAMILY),
                 bold: false,
                 italic: false,
+                card_bg: false,
+                outlined: true,
                 size: (48.0, 33.0), // 渲染层测量后的缓存
             },
             style: Style::new([255, 255, 255, 255], 2.0),
@@ -474,6 +560,8 @@ mod tests {
             font_family: std::sync::Arc::from(DEFAULT_FONT_FAMILY),
             bold: true,
             italic: false,
+            card_bg: true,
+            outlined: false,
             size: (64.0, 44.0),
         };
         let b2 = obj.bounds();
@@ -489,10 +577,11 @@ mod tests {
         assert!(Tool::ALL.contains(&Tool::Line));
         assert!(Tool::ALL.contains(&Tool::Ellipse));
         assert!(Tool::ALL.contains(&Tool::Freehand));
-        assert_eq!(Tool::ALL.len(), 10);
+        assert!(Tool::ALL.contains(&Tool::Loupe));
+        assert_eq!(Tool::ALL.len(), 11);
     }
 
-    /// `settings::last_tool` 把 `Tool as u8` 当 `Tool::ALL` 的下标用（见 ADR 0030），
+    /// `settings::last_tool` 把 `Tool as u8` 当 `Tool::ALL` 的下标用，
     /// 因此「枚举声明顺序 == `ALL` 顺序」是隐含契约：以后无论重排枚举还是重排工具栏，
     /// 这条断言会立即报错，而不是默默把用户上次的工具还原成别的。
     #[test]
@@ -513,6 +602,8 @@ mod tests {
                 mark: Badge::Num(n),
                 font_size: 20.0,
                 radius: 14.0,
+                style: BadgeStyle::FilledCircle,
+                format: SerialFormat::Arabic,
             },
             style: Style::new([255, 0, 0, 255], 3.0),
         }
@@ -579,6 +670,7 @@ mod tests {
                 b: Point::new(11.0, 22.0),
                 radius: 16.0,
                 corner: 0.0,
+                mode: BlurMode::Gaussian,
             },
             style: Style::new([0, 0, 0, 255], 2.0),
         };
@@ -588,13 +680,14 @@ mod tests {
         assert!(Tool::ALL.contains(&Tool::Highlight) && Tool::ALL.contains(&Tool::Blur));
     }
 
-    /// EDT-13 直线：点到线段距离命中；包围盒含线宽余量；无控制柄 / 圆角。
+    /// 直线：点到线段距离命中；包围盒含线宽余量；无控制柄 / 圆角。
     #[test]
     fn line_hit_bounds_and_no_handles() {
         let line = Object {
             kind: Kind::Line {
                 from: Point::new(10.0, 10.0),
                 to: Point::new(110.0, 10.0),
+                wavy: false,
             },
             style: Style::new([255, 0, 0, 255], 4.0),
         };
@@ -607,7 +700,7 @@ mod tests {
         assert!(line.kind.corner().is_none(), "直线无圆角");
     }
 
-    /// EDT-14 椭圆：描边命中轮廓、内部不命中；填充后内部命中；Shift 正圆外接正方形。
+    /// 椭圆：描边命中轮廓、内部不命中；填充后内部命中；Shift 正圆外接正方形。
     #[test]
     fn ellipse_hit_stroke_and_fill() {
         let stroke = Object {
@@ -639,7 +732,7 @@ mod tests {
         assert!(stroke.kind.corner().is_none(), "椭圆无圆角手柄");
     }
 
-    /// EDT-15 手绘：折线命中；包围盒覆盖全点列；remap 按包围盒映射所有点。
+    /// 手绘：折线命中；包围盒覆盖全点列；remap 按包围盒映射所有点。
     #[test]
     fn freehand_hit_bounds_and_remap() {
         let mut obj = Object {
@@ -683,7 +776,7 @@ mod tests {
         assert!(obj.kind.corner().is_none(), "手绘无圆角手柄");
     }
 
-    /// EDT-15：点列 `Arc` 共享——`Document::begin` 的整份快照不得因后续编辑被污染，
+    /// 点列 `Arc` 共享——`Document::begin` 的整份快照不得因后续编辑被污染，
     /// 同时未编辑时快照之间共享同一份点列（内存不随笔画长度 × 历史层数膨胀）。
     #[test]
     fn freehand_points_share_history_payload() {
@@ -707,5 +800,52 @@ mod tests {
         assert!(!Arc::ptr_eq(pts, snap), "编辑后应各自持有一份（写时拷贝）");
         assert_eq!((snap[0], snap.len()), (first_before, len_before), "历史快照不应被污染");
         assert_eq!(pts[0], Point::new(5.0, 5.0), "新对象应已平移");
+    }
+
+    #[test]
+    fn blur_brush_and_loupe_geometry() {
+        // 单点画笔打码可命中、包围盒含笔刷半径，且平移/缩放正确
+        let mut brush = Object {
+            kind: Kind::BlurBrush {
+                pts: Arc::new(vec![Point::new(50.0, 50.0)]),
+                brush_size: 32.0,
+                radius: 16.0,
+                mode: BlurMode::Mosaic,
+            },
+            style: Style::new([0, 0, 0, 255], 2.0),
+        };
+        assert!(brush.hit(Point::new(60.0, 50.0), 2.0), "单点画笔圆斑内应命中");
+        assert!(!brush.hit(Point::new(100.0, 50.0), 2.0), "远处不应命中");
+        assert!(brush.kind.corner().is_none());
+        brush.kind.translate(10.0, -5.0);
+        assert!(brush.hit(Point::new(60.0, 45.0), 2.0));
+
+        // 标注放大镜：圆形命中、平移保半径、缩放调半径
+        let mut loupe = Object {
+            kind: Kind::Loupe {
+                center: Point::new(100.0, 100.0),
+                radius: 40.0,
+                zoom: 2.0,
+            },
+            style: Style::new([216, 74, 47, 255], 4.0),
+        };
+        assert!(loupe.hit(Point::new(130.0, 100.0), 2.0));
+        assert!(!loupe.hit(Point::new(160.0, 100.0), 2.0));
+        assert!(loupe.kind.corner().is_none());
+        let b = loupe.bounds();
+        assert!(b.x0 <= 50.0 && b.x1 >= 150.0, "包围盒应覆盖阴影与描边：{b:?}");
+        // 等尺寸平移 remap 不应改变半径
+        let moved = Bounds {
+            x0: b.x0 + 20.0,
+            y0: b.y0 + 10.0,
+            x1: b.x1 + 20.0,
+            y1: b.y1 + 10.0,
+        };
+        loupe.kind.remap(b, moved);
+        let Kind::Loupe { center, radius, .. } = loupe.kind else {
+            panic!("应仍是放大镜")
+        };
+        assert!((center.x - 120.0).abs() < 0.01 && (center.y - 110.0).abs() < 0.01);
+        assert!((radius - 40.0).abs() < 0.01, "平移不应改变半径：{radius}");
     }
 }

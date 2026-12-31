@@ -1,31 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 「保存」页的两个**真下拉**（OUT-2 / ADR 0041）：格式与同名策略。
+//! 「保存」页的两个**真下拉**：格式与同名策略。
 //! 点开一层列表 → 点选项生效 → 点列表外 / `Esc` 收起；展开期间点击**只**用于选项或收起，
 //! 绝不穿透到下层控件（`interact::on_click` 会先问 `on_list_click`）。
 
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::Pixmap;
 
-use crate::editor::Point;
 use crate::overlay::geometry::SelRect;
-use crate::overlay::shape::rounded_rect;
-use crate::render::text as dwrite;
+use crate::render::glass::{GlassStyle, LensStyle, render_glass_lens, render_glass_surface};
+use crate::render::text::{self as dwrite, FontSpec};
 use crate::settings::{ExistingFile, SaveFormat};
 
 use super::super::Panel;
 use super::super::controls::{CONTENT_HEADER_H, Item, Layout, PAD, Row, RowId, W};
-use super::super::draw::draw_text;
+use super::super::draw::{draw_spec_centered, draw_spec_vcenter};
 
 /// 下拉候选（顺序即列表顺序，索引用于写回）。
-pub(super) fn select_options(id: RowId) -> Vec<&'static str> {
+pub(in crate::settings::panel) fn select_options(id: RowId) -> Vec<&'static str> {
     match id {
         RowId::QuickFormat => SaveFormat::ALL.iter().map(|f| f.title()).collect(),
         RowId::QuickOnExist => ExistingFile::ALL.iter().map(|e| e.title()).collect(),
+        RowId::TranslateDialect => crate::translate::Dialect::ALL.iter().map(|d| d.label()).collect(),
         _ => Vec::new(),
     }
 }
 
 /// 当前选中的下标。
-pub(super) fn select_index(panel: &Panel, id: RowId) -> usize {
+pub(in crate::settings::panel) fn select_index(panel: &Panel, id: RowId) -> usize {
     match id {
         RowId::QuickFormat => SaveFormat::ALL
             .iter()
@@ -35,17 +35,21 @@ pub(super) fn select_index(panel: &Panel, id: RowId) -> usize {
             .iter()
             .position(|e| *e == panel.config.quick_save.on_exist)
             .unwrap_or(0),
+        RowId::TranslateDialect => crate::translate::Dialect::ALL
+            .iter()
+            .position(|d| *d == panel.config.translate.dialect)
+            .unwrap_or(0),
         _ => 0,
     }
 }
 
 /// 当前值文字。
-pub(super) fn select_value(panel: &Panel, id: RowId) -> &'static str {
+pub(in crate::settings::panel) fn select_value(panel: &Panel, id: RowId) -> &'static str {
     select_options(id).get(select_index(panel, id)).copied().unwrap_or("")
 }
 
 /// 写回选中项（并标记待应用）。
-pub(super) fn apply_option(panel: &mut Panel, id: RowId, index: usize) {
+pub(in crate::settings::panel) fn apply_option(panel: &mut Panel, id: RowId, index: usize) {
     match id {
         RowId::QuickFormat => match SaveFormat::ALL.get(index) {
             Some(f) => panel.config.quick_save.format = *f,
@@ -55,17 +59,23 @@ pub(super) fn apply_option(panel: &mut Panel, id: RowId, index: usize) {
             Some(e) => panel.config.quick_save.on_exist = *e,
             None => return,
         },
+        RowId::TranslateDialect => match crate::translate::Dialect::ALL.get(index) {
+            Some(d) => {
+                panel.config.translate.dialect = *d;
+                panel.sync_ai_config();
+            }
+            None => return,
+        },
         _ => return,
     }
     panel.config_dirty = true;
 }
 
 /// 控件胶囊的位置：绘制与命中共用这一份几何（否则「看着在哪」与「点在哪」会分叉）。
-pub(super) fn pill_rect(panel: &Panel, row: &Row, value: &str) -> SelRect {
+pub(in crate::settings::panel) fn pill_rect(panel: &Panel, row: &Row, value: &str) -> SelRect {
     let s = panel.scale;
-    let size = 15.0 * s;
     let text = format!("{value}   ▾");
-    let (tw, _) = dwrite::measure(&text, &dwrite::FontSpec::new(size));
+    let (tw, _) = dwrite::measure(&text, &FontSpec::ui(13.5 * s));
     let bw = ((tw + 24.0 * s) as i32).min(row.control.w);
     let bh = ((30.0 * s) as i32).min(row.control.h);
     SelRect {
@@ -82,7 +92,7 @@ pub(in crate::settings::panel) fn list_rect(panel: &Panel, layout: &Layout, id: 
     let pill = pill_rect(panel, &row, select_value(panel, id));
     let s = panel.scale;
     let opts = select_options(id);
-    let spec = dwrite::FontSpec::new(15.0 * s);
+    let spec = FontSpec::ui_medium(13.5 * s);
     let mut w = pill.w;
     for o in &opts {
         w = w.max(dwrite::measure(o, &spec).0 as i32 + 2 * (14.0 * s) as i32);
@@ -165,7 +175,7 @@ fn find_row(layout: &Layout, id: RowId) -> Option<Row> {
     })
 }
 
-/// 展开的下拉列表（画在所有行之上；变量说明浮层之后、轻通知之前）。
+/// 展开的下拉列表（液态玻璃弹出浮层 + 抬升活动透镜，零脏灰投影）。
 pub(in crate::settings::panel) fn draw_list(pixmap: &mut Pixmap, panel: &Panel, layout: &Layout) {
     let Some(id) = panel.open_select else {
         return;
@@ -175,54 +185,48 @@ pub(in crate::settings::panel) fn draw_list(pixmap: &mut Pixmap, panel: &Panel, 
     };
     let p = panel.palette;
     let s = panel.scale;
-    rounded_rect(
-        pixmap,
-        list,
-        (8.0 * s) as f32,
-        [p.bg[0], p.bg[1], p.bg[2], 255],
-        Some(p.border),
-    );
+    let dark = p.bg[0] < 128;
+    render_glass_surface(pixmap, list, 12.0 * s, dark, s, GlassStyle::Popover);
     let current = select_index(panel, id);
     for (i, text) in select_options(id).iter().enumerate() {
         let r = item_rect(list, i, s);
         if i == current {
-            rounded_rect(pixmap, r, (5.0 * s) as f32, p.accent_soft, None);
+            render_glass_lens(pixmap, r, 8.0 * s, dark, s, LensStyle::Active);
         } else if panel.select_hover == Some(i) {
-            rounded_rect(pixmap, r, (5.0 * s) as f32, p.row_hover, None);
+            render_glass_lens(pixmap, r, 8.0 * s, dark, s, LensStyle::Hover);
         }
-        let size = 15.0 * s;
-        let color = if i == current { p.accent } else { p.text };
-        let x = r.x as f32 + 14.0 * s;
-        let y = r.y as f32 + (r.h as f32 - size * 1.2) / 2.0;
-        draw_text(pixmap, x, y, text, size, color);
+        let spec = if i == current {
+            FontSpec::ui_medium(13.5 * s)
+        } else {
+            FontSpec::ui(13.5 * s)
+        };
+        let color = if i == current { p.accent_text } else { p.text };
+        draw_spec_vcenter(pixmap, r.x as f32 + 12.0 * s, r.y, r.h, text, &spec, color);
     }
 }
 
-/// 下拉外观：右侧的数值 + 箭头（展开时用强调色边框 / 文字区分）。
+/// 下拉外观：液态玻璃键帽胶囊 + 下拉三角（展开态抬升为活动晶体透镜）。
 pub(super) fn draw_select(pixmap: &mut Pixmap, panel: &Panel, row: &Row, value: &str, open: bool) {
     let p = panel.palette;
     let s = panel.scale;
-    let size = 15.0 * s;
-    // 箭头固定用 `▾`（不用 `▴`）：部分字体没有 `▴` 字形，会回退成别的形状反而看着是「朝下」。
+    let dark = p.bg[0] < 128;
     let text = format!("{value}   ▾");
     let rect = pill_rect(panel, row, value);
-    rounded_rect(
+    let style = if open {
+        LensStyle::Active
+    } else {
+        LensStyle::Keycap {
+            hovered: false,
+            capturing: false,
+        }
+    };
+    render_glass_lens(pixmap, rect, 9.0 * s, dark, s, style);
+    draw_spec_centered(
         pixmap,
         rect,
-        (6.0 * s) as f32,
-        [p.bg[0], p.bg[1], p.bg[2], 255],
-        Some(if open { p.accent } else { p.border }),
-    );
-    let (tw, _) = dwrite::measure(&text, &dwrite::FontSpec::new(size));
-    let x = rect.x as f32 + (rect.w as f32 - tw) / 2.0;
-    let y = rect.y as f32 + (rect.h as f32 - size * 1.2) / 2.0;
-    dwrite::draw(
-        pixmap,
-        Point::new(x, y),
         &text,
-        &dwrite::FontSpec::new(size),
-        if open { p.accent } else { p.text },
-        Transform::identity(),
+        &FontSpec::ui(13.5 * s),
+        if open { p.accent_text } else { p.text },
     );
 }
 

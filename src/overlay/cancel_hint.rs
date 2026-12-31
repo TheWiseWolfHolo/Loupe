@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 取消的二次确认（OUT-3 / ADR 0027 / issue #120）：有未保存标注且开启防护时，
+//! 取消的二次确认：有未保存标注且开启防护时，
 //! `Esc` / 右键第一次只「待命」并弹出非模态提示，同一键在时间窗内再按一次才退出。
 //!
 //! 用自绘提示替代系统确认框：不打断操作，与「防误触丢标注」的目的等价
@@ -9,15 +9,16 @@
 
 use std::time::{Duration, Instant};
 
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{PathBuilder, Pixmap, Transform};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::Overlay;
 use super::geometry::{SelRect, expand_rect};
-use super::shape::rounded_rect;
+use super::shape::{paint_of, rounded_rect};
 use super::ui::Ui;
 use crate::editor::Point;
 use crate::render::text::{self as dwrite, FontSpec};
+use crate::theme::Palette;
 
 /// 二次确认时间窗（毫秒）：待命后须在此窗口内按同一键才退出。
 pub(super) const WINDOW_MS: u64 = 2000;
@@ -34,10 +35,6 @@ pub(super) const KEY_RBUTTON: u32 = 0x02;
 /// Esc 的键标识。
 pub(super) const KEY_ESCAPE: u32 = 0x1B;
 
-/// 提醒底色（琥珀）与文字色：不透明、在任意截图内容上都醒目，不随主题变化。
-const ALERT_BG: [u8; 4] = [255, 179, 0, 255];
-const ALERT_FG: [u8; 4] = [40, 40, 40, 255];
-const ALERT_BORDER: [u8; 4] = [120, 80, 0, 170];
 /// 贴在选区内部时距选区边缘的内边距（基准像素）。
 const INSET_BASE: f32 = 8.0;
 /// 退到选区外（上 / 下）时与选区边缘的间距（基准像素）。
@@ -47,13 +44,15 @@ const PAD_X_BASE: f32 = 14.0;
 /// 提示垂直内边距。
 const PAD_Y_BASE: f32 = 8.0;
 /// 提示圆角半径。
-const RADIUS_BASE: f32 = 8.0;
+const RADIUS_BASE: f32 = 10.0;
 /// 提示字号。
-const FONT_BASE: f32 = 14.0;
+const FONT_BASE: f32 = 13.5;
+/// 状态圆点占位宽。
+const DOT_SPACE_BASE: f32 = 14.0;
 /// 离屏幕边缘的最小留白。
 const MARGIN_BASE: f32 = 4.0;
 /// 贴在选区内部时，提示最多占选区可用高度的比例：小选区里提示若几乎占满高度，
-/// 会盖掉大半内容（issue #120 测试反馈），此时改为退到选区外。
+/// 会盖掉大半内容，此时改为退到选区外。
 const INTERIOR_MAX_HEIGHT_RATIO: f32 = 0.5;
 
 /// 已弹出的提示：矩形 + 文字 + 起始时刻（渐隐用）+ 是否已进入渐隐阶段。
@@ -182,10 +181,10 @@ pub(super) fn hint_text(key: u32, editing: bool) -> String {
 /// 提示几何：优先贴在**选区内部右上角**；选区塞不下整个提示时退到**选区上方**，
 /// 上方空间不足（选区贴屏幕顶）再退到**下方**；最后水平钳回屏幕内。
 pub(super) fn hint_rect(text: &str, anchor: SelRect, vw: i32, vh: i32, ui: Ui) -> SelRect {
-    let spec = FontSpec::new(ui.f(FONT_BASE));
+    let spec = FontSpec::ui_medium(ui.f(FONT_BASE));
     let (tw, th) = dwrite::measure(text, &spec);
     let (pad_x, pad_y) = (ui.f(PAD_X_BASE), ui.f(PAD_Y_BASE));
-    let w = (tw + pad_x * 2.0).ceil() as i32;
+    let w = (tw + pad_x * 2.0 + ui.f(DOT_SPACE_BASE)).ceil() as i32;
     let h = (th + pad_y * 2.0).ceil() as i32;
     let inset = ui.px(INSET_BASE);
     let gap = ui.px(GAP_BASE);
@@ -194,7 +193,7 @@ pub(super) fn hint_rect(text: &str, anchor: SelRect, vw: i32, vh: i32, ui: Ui) -
     let clamp_y = |y: i32| y.clamp(margin, (vh - h - margin).max(margin));
 
     // 1) 选区内部右上角：宽塞得下，且提示高度不超过可用高度的一半
-    //    （「刚好够高」也算挤：小选区里提示会盖掉大半内容，issue #120 测试反馈）
+    //    （「刚好够高」也算挤：小选区里提示会盖掉大半内容）
     let room_h = (anchor.h - inset * 2).max(0) as f32;
     if w + inset <= anchor.w && (h as f32) <= room_h * INTERIOR_MAX_HEIGHT_RATIO {
         return SelRect {
@@ -219,24 +218,50 @@ pub(super) fn hint_rect(text: &str, anchor: SelRect, vw: i32, vh: i32, ui: Ui) -
     }
 }
 
-/// 绘制提示（屏幕显示层，不进导出烘焙）；末尾按 `fade_alpha` 淡出。
-pub(super) fn draw(pixmap: &mut Pixmap, hint: &CancelHint, ui: Ui) {
+/// 绘制液态玻璃二次确认胶囊（屏幕显示层，不进导出烘焙）；末尾按 `fade_alpha` 淡出。
+pub(super) fn draw(pixmap: &mut Pixmap, hint: &CancelHint, p: &Palette, ui: Ui) {
     let a = fade_alpha(hint.start.elapsed().as_secs_f32() * 1000.0);
-    let scale = |v: u8, a: f32| (v as f32 * a).round() as u8;
-    let bg = [ALERT_BG[0], ALERT_BG[1], ALERT_BG[2], scale(ALERT_BG[3], a)];
-    let fg = [ALERT_FG[0], ALERT_FG[1], ALERT_FG[2], scale(ALERT_FG[3], a)];
-    let border = [
-        ALERT_BORDER[0],
-        ALERT_BORDER[1],
-        ALERT_BORDER[2],
-        scale(ALERT_BORDER[3], a),
-    ];
-    rounded_rect(pixmap, hint.rect, ui.f(RADIUS_BASE), bg, Some(border));
-    let spec = FontSpec::new(ui.f(FONT_BASE));
-    let (tw, th) = dwrite::measure(&hint.text, &spec);
-    let x = hint.rect.x as f32 + (hint.rect.w as f32 - tw) / 2.0;
+    let fade = |c: [u8; 4]| [c[0], c[1], c[2], (c[3] as f32 * a).round() as u8];
+    let dark = p.bg[0] < 128;
+    let rad = (hint.rect.h as f32 * 0.48).min(ui.f(RADIUS_BASE * 1.8));
+    if a > 0.85 {
+        crate::render::glass::render_glass_surface(
+            pixmap,
+            hint.rect,
+            rad,
+            dark,
+            ui.scale(),
+            crate::render::glass::GlassStyle::FloatingBar,
+        );
+    } else {
+        rounded_rect(pixmap, hint.rect, rad, fade(p.bg), Some(fade(p.border)));
+    }
+    let dot_r = ui.f(3.0);
+    let cx = hint.rect.x as f32 + ui.f(PAD_X_BASE) + dot_r;
+    let cy = hint.rect.y as f32 + hint.rect.h as f32 / 2.0;
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, dot_r);
+    if let Some(path) = pb.finish() {
+        pixmap.fill_path(
+            &path,
+            &paint_of(fade(p.warning)),
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let spec = FontSpec::ui_medium(ui.f(FONT_BASE));
+    let (_, th) = dwrite::measure(&hint.text, &spec);
+    let x = cx + dot_r + ui.f(8.0);
     let y = hint.rect.y as f32 + (hint.rect.h as f32 - th) / 2.0;
-    dwrite::draw(pixmap, Point::new(x, y), &hint.text, &spec, fg, Transform::identity());
+    dwrite::draw(
+        pixmap,
+        Point::new(x, y),
+        &hint.text,
+        &spec,
+        fade(p.text),
+        Transform::identity(),
+    );
 }
 
 #[cfg(test)]
@@ -339,15 +364,15 @@ mod tests {
         assert!(r.x >= 0 && r.x + r.w <= vw && r.y >= 0 && r.y + r.h <= vh);
     }
 
-    /// 选区高度只是「微微」大于提示：仍退到选区外，避免提示盖掉小选区大半内容（issue #120 测试反馈）。
+    /// 选区高度只是「微微」大于提示：仍退到选区外，避免提示盖掉小选区大半内容。
     #[test]
     fn hint_rect_falls_out_when_selection_barely_fits_hint() {
         let ui = Ui::from_dpi(96);
         let (vw, vh) = (1920, 1080);
         let text = "再按一次 Esc 放弃标注并退出截图";
-        let spec = FontSpec::new(ui.f(FONT_BASE));
+        let spec = FontSpec::ui_medium(ui.f(FONT_BASE));
         let (tw, th) = dwrite::measure(text, &spec);
-        let hint_w = (tw + ui.f(PAD_X_BASE) * 2.0).ceil() as i32;
+        let hint_w = (tw + ui.f(PAD_X_BASE) * 2.0 + ui.f(DOT_SPACE_BASE)).ceil() as i32;
         let hint_h = (th + ui.f(PAD_Y_BASE) * 2.0).ceil() as i32;
         // 宽度宽裕、高度只比提示多几像素（用户反馈的「微微大于」场景）
         let sel = SelRect {
@@ -396,7 +421,7 @@ mod tests {
         }
     }
 
-    /// 高 DPI 下提示同步放大（CAP-5）。
+    /// 高 DPI 下提示同步放大。
     #[test]
     fn hint_rect_scales_with_dpi() {
         let sel = SelRect {

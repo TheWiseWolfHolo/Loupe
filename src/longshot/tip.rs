@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 长截图状态条按钮的悬浮提示（交互补全）：停留 400ms 后在外侧弹出「名称 · 快捷键」
-//! 小气泡，与覆盖层工具栏（EDT-10 / ADR 0020）用同一套几何与绘制（`overlay::toolbar::tip`），
+//! 小气泡，与覆盖层工具栏用同一套几何与绘制（`overlay::toolbar::tip`），
 //! 不另写一份观感。悬停底色在 `bar::render` 里画。
 //!
 //! 独立分层窗口且带 `WS_EX_TRANSPARENT`：气泡若吃掉鼠标消息，状态条就收不到
@@ -18,7 +18,7 @@ use crate::overlay::toolbar::tip::{Bubble, bubble_rect, draw};
 use crate::overlay::ui::Ui;
 use crate::theme::Palette;
 
-/// 悬停延迟（毫秒），与覆盖层工具栏一致（ADR 0020）。
+/// 悬停延迟（毫秒），与覆盖层工具栏一致。
 pub(super) const DELAY_MS: u32 = 400;
 /// 一次性定时器 ID（同一窗口内唯一：1 = 抓帧拍，见 `window::TIMER_ID`）。
 pub(super) const TIMER_ID: usize = 2;
@@ -48,14 +48,14 @@ impl Tip {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(def_proc),
                 hInstance: hinstance,
-                lpszClassName: w!("airsnip.longshot.tip"),
+                lpszClassName: w!("loupe.longshot.tip"),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
                 // WS_EX_TRANSPARENT：鼠标穿透，悬停不会因为气泡盖住而丢失
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                w!("airsnip.longshot.tip"),
+                w!("loupe.longshot.tip"),
                 w!(""),
                 WS_POPUP,
                 0,
@@ -68,6 +68,7 @@ impl Tip {
                 None,
             )
             .ok()?;
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let (mem_dc, bmp, bits) = crate::overlay::surface::create_dib_surface(max_w as u32, max_h as u32).ok()?;
             Some(Self {
                 hwnd,

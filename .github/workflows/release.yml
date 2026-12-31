@@ -1,0 +1,291 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish (e.g. v0.22.0). Must match Cargo.toml version.'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Validate release tag input
+        id: tag_input
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $env:INPUT_TAG.Trim()
+          } else {
+            $env:REF_NAME.Trim()
+          }
+          if ($tag -cnotmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "Invalid release tag '$tag'. Expected format vX.Y.Z or vX.Y.Z-prerelease"
+          }
+          $ver = $Matches[1]
+          $isPrerelease = if ($ver.Contains('-')) { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Validated release tag: $tag ($ver, prerelease=$isPrerelease)"
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag_input.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify tag ref and Cargo.toml version parity
+        id: version
+        env:
+          RELEASE_TAG: ${{ steps.tag_input.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.tag_input.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $tagVer = $env:RELEASE_VERSION
+
+          git rev-parse --verify "refs/tags/$tag^{commit}" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tag '$tag' does not exist in repository."
+          }
+          $tagCommit = (git rev-parse "refs/tags/$tag^{commit}" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
+            throw "Failed to resolve commit for tag '$tag'."
+          }
+          $headCommit = (git rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headCommit)) {
+            throw 'Failed to resolve checked-out HEAD commit.'
+          }
+          if ($tagCommit -cne $headCommit) {
+            throw "Checked-out HEAD ($headCommit) does not match tag $tag ($tagCommit)."
+          }
+
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Failed to parse version from Cargo.toml'
+          }
+          $cargoVer = $Matches[1]
+          if ($tagVer -cne $cargoVer) {
+            throw "Tag version ($tagVer) does not match Cargo.toml version ($cargoVer)."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$cargoVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Verified release tag $tag at $headCommit (version $cargoVer)"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy lint
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run unit tests (headless)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -- --skip capture::tests::capture_screen_works --skip clipboard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check examples
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --examples
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binary with remapped paths
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+          LOUPE_UPDATE_MANIFEST_URL: ${{ vars.LOUPE_UPDATE_MANIFEST_URL }}
+          LOUPE_UPDATE_ED25519_PUBKEY: ${{ vars.LOUPE_UPDATE_ED25519_PUBKEY }}
+          LOUPE_UPDATE_MLDSA65_PUBKEY: ${{ vars.LOUPE_UPDATE_MLDSA65_PUBKEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $ws = $env:WORKSPACE_DIR
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB% --remap-path-prefix=$ws=/loupe --remap-path-prefix=$cargoHome=/cargo"
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item -LiteralPath 'target\release\loupe.exe'
+          $limit = 6 * 1024 * 1024
+          Write-Host ("Release binary size: {0:N2} MiB ({1} bytes)" -f ($exe.Length / 1MB), $exe.Length)
+          if ($exe.Length -gt $limit) {
+            throw ("Release binary exceeded 6 MiB budget: {0} > {1}" -f $exe.Length, $limit)
+          }
+
+      - name: Package standalone exe, portable zip & SHA256SUMS
+        id: pkg
+        env:
+          WORKSPACE_DIR: ${{ github.workspace }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $dist = Join-Path $env:WORKSPACE_DIR 'dist'
+          if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+          [void][IO.Directory]::CreateDirectory($dist)
+
+          $exeName = "loupe-v$ver-x86_64-windows.exe"
+          $zipName = "loupe-v$ver-x86_64-portable.zip"
+          $exeOut = Join-Path $dist $exeName
+          Copy-Item -LiteralPath 'target\release\loupe.exe' -Destination $exeOut
+
+          # Assemble portable zip with portable.flag, licenses, and on-demand OCR model installer
+          $stage = Join-Path $dist 'portable-stage'
+          [void][IO.Directory]::CreateDirectory((Join-Path $stage 'scripts'))
+          Copy-Item -LiteralPath 'target\release\loupe.exe' -Destination (Join-Path $stage 'loupe.exe')
+          [IO.File]::WriteAllText((Join-Path $stage 'portable.flag'), '', [Text.UTF8Encoding]::new($false))
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stage 'LICENSE')
+          Copy-Item -LiteralPath 'NOTICE' -Destination (Join-Path $stage 'NOTICE')
+          Copy-Item -LiteralPath 'THIRD-PARTY.md' -Destination (Join-Path $stage 'THIRD-PARTY.md')
+          Copy-Item -LiteralPath 'models.lock.json' -Destination (Join-Path $stage 'models.lock.json')
+          Copy-Item -LiteralPath 'scripts\install-models.ps1' -Destination (Join-Path $stage 'scripts\install-models.ps1')
+
+          $zipOut = Join-Path $dist $zipName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipOut -CompressionLevel Optimal
+          Remove-Item -LiteralPath $stage -Recurse -Force
+
+          $exeHash = (Get-FileHash -LiteralPath $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -LiteralPath $zipOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(
+            "$exeHash  $exeName",
+            "$zipHash  $zipName"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), "$sums`n", [Text.UTF8Encoding]::new($false))
+
+          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build update-sign helper (without signing secrets in env)
+        if: steps.tag_input.outputs.is_prerelease != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --example update-sign
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate dual-signed latest.json (isolated signing step)
+        id: sign
+        if: steps.tag_input.outputs.is_prerelease != 'true'
+        env:
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          EXE_NAME: ${{ steps.pkg.outputs.exe_name }}
+          EXE_SHA256: ${{ steps.pkg.outputs.exe_sha256 }}
+          LOUPE_UPDATE_ED25519_KEY: ${{ secrets.LOUPE_UPDATE_ED25519_KEY }}
+          LOUPE_UPDATE_MLDSA65_KEY: ${{ secrets.LOUPE_UPDATE_MLDSA65_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hasEd = -not [string]::IsNullOrWhiteSpace($env:LOUPE_UPDATE_ED25519_KEY)
+          $hasPq = -not [string]::IsNullOrWhiteSpace($env:LOUPE_UPDATE_MLDSA65_KEY)
+          if (-not $hasEd -and -not $hasPq) {
+            Write-Host 'Update signing secrets not configured; skipping latest.json generation.'
+            'signed=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          if ($hasEd -ne $hasPq) {
+            throw 'Partial signing secret configuration detected: both LOUPE_UPDATE_ED25519_KEY and LOUPE_UPDATE_MLDSA65_KEY must be configured together.'
+          }
+
+          $ver = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $exeName = $env:EXE_NAME
+          $exeHash = $env:EXE_SHA256
+          $downloadUrl = "https://github.com/$($env:GH_REPO)/releases/download/$tag/$exeName"
+          $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+
+          & target\release\examples\update-sign.exe `
+            --version $ver `
+            --sha256 $exeHash `
+            --manifest `
+            --url $downloadUrl `
+            --pub-date $pubDate `
+            --notes "Loupe $tag" `
+            --out dist/latest.json
+          if ($LASTEXITCODE -ne 0) {
+            throw "update-sign failed with exit code $LASTEXITCODE"
+          }
+
+          $parsed = Get-Content -LiteralPath 'dist/latest.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($parsed.version -ne $ver -or $parsed.sha256 -ne $exeHash) {
+            throw 'Generated latest.json metadata mismatch.'
+          }
+          'signed=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host 'Generated dual-signed dist/latest.json.'
+
+      - name: Verify dual-signed latest.json against embedded public keys (without signing secrets)
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          LOUPE_UPDATE_MANIFEST_URL: ${{ vars.LOUPE_UPDATE_MANIFEST_URL }}
+          LOUPE_UPDATE_ED25519_PUBKEY: ${{ vars.LOUPE_UPDATE_ED25519_PUBKEY }}
+          LOUPE_UPDATE_MLDSA65_PUBKEY: ${{ vars.LOUPE_UPDATE_MLDSA65_PUBKEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --release update::manifest::tests::verifies_generated_manifest -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) {
+            throw "Generated dist/latest.json failed embedded dual-key verification (exit $LASTEXITCODE)."
+          }
+          Write-Host 'Verified dual-signed dist/latest.json against embedded public keys.'
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Loupe ${{ steps.version.outputs.tag }}
+          prerelease: ${{ steps.tag_input.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.tag_input.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: true
+          body: |
+            ### Downloads
+
+            - **`loupe-v${{ steps.version.outputs.version }}-x86_64-windows.exe`**: Standalone Windows x64 executable (static MSVC CRT, no external runtime required).
+            - **`loupe-v${{ steps.version.outputs.version }}-x86_64-portable.zip`**: Portable archive with `portable.flag` (stores settings and data under `.\data\`), license notices, and the offline OCR model installer.
+            - **`SHA256SUMS.txt`**: SHA-256 checksums for release binaries.
+
+            ### Optional Offline OCR & AI Inpainting Models
+
+            Release archives do not bundle third-party model weights or proprietary Microsoft DirectML redistributables. To enable offline PP-OCRv5 recognition (and optionally MI-GAN offline AI erase):
+
+            ```powershell
+            # Portable ZIP (run inside the extracted portable folder so models go to .\data\models)
+            pwsh -File scripts/install-models.ps1 -ModelsDir .\data\models
+            # Optional: include MI-GAN (~27 MB)
+            pwsh -File scripts/install-models.ps1 -WithInpaint -ModelsDir .\data\models
+
+            # Standard per-user install (installs to %APPDATA%\loupe\models)
+            pwsh -File scripts/install-models.ps1
+            ```
+
+            ### Windows SmartScreen Note
+
+            Loupe is an open-source project without a paid commercial Authenticode code-signing certificate. Windows Defender SmartScreen may display an *"Unknown publisher"* warning on first launch. You can verify the binary against `SHA256SUMS.txt` or build directly from source, then choose **More info -> Run anyway**.
+          files: |
+            dist/*

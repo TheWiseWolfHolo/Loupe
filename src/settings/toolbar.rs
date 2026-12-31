@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 工具栏可见性（EDT-16，issue #143）：把工具栏收成用户自己常用的那一小块。
+//! 工具栏可见性：把工具栏收成用户自己常用的那一小块。
 //!
 //! 这是**纯视觉**偏好，不是功能开关：隐藏不改变任何能力 —— 快捷键照旧生效、
-//! 输出行为照旧、标注照旧用上次的颜色。关键词是「隐藏 ≠ 禁用」（见 ADR 0033）。
+//! 输出行为照旧、标注照旧用上次的颜色。关键词是「隐藏 ≠ 禁用」。
 //!
 //! 因此配置只存**隐藏集合**且用稳定字符串键（`[toolbar] hidden = ["tool.ellipse"]`）：
 //! - 默认全可见，用户不动设置时界面与没有这个功能时完全一致；
@@ -23,24 +23,25 @@ pub enum ToolbarGroup {
     File,
 }
 
-const TOOL_SLOTS: [ToolbarSlot; 11] = [
-    // ADR 0036：指针（移动选区）排首位，框选完成后的缺省态
+const TOOL_SLOTS: [ToolbarSlot; 12] = [
+    // 保留移动键位配置，其余工具按 PixPin 熟悉视觉顺序排布（矩形/椭圆/聚光灯/放大镜在主栏合并为形状组）
     ToolbarSlot::Move,
     ToolbarSlot::Tool(Tool::Rect),
+    ToolbarSlot::Tool(Tool::Ellipse),
+    ToolbarSlot::Tool(Tool::Glow),
+    ToolbarSlot::Tool(Tool::Loupe),
+    ToolbarSlot::Tool(Tool::Line),
     ToolbarSlot::Tool(Tool::Arrow),
-    ToolbarSlot::Tool(Tool::Text),
+    ToolbarSlot::Tool(Tool::Number),
+    ToolbarSlot::Tool(Tool::Freehand),
     ToolbarSlot::Tool(Tool::Highlight),
     ToolbarSlot::Tool(Tool::Blur),
-    ToolbarSlot::Tool(Tool::Glow),
-    ToolbarSlot::Tool(Tool::Number),
-    ToolbarSlot::Tool(Tool::Line),
-    ToolbarSlot::Tool(Tool::Ellipse),
-    ToolbarSlot::Tool(Tool::Freehand),
+    ToolbarSlot::Tool(Tool::Text),
 ];
 const COLOR_SLOTS: [ToolbarSlot; SWATCH_COUNT] = [
     ToolbarSlot::Color(0),
     ToolbarSlot::Color(1),
-    // EDT-19：第 3 格是渐变色块（2 个纯色 + 1 个渐变）
+    // 第 3 格是渐变色块（2 个纯色 + 1 个渐变）
     ToolbarSlot::Color(2),
 ];
 const EDIT_SLOTS: [ToolbarSlot; 5] = [
@@ -50,8 +51,18 @@ const EDIT_SLOTS: [ToolbarSlot; 5] = [
     ToolbarSlot::Redo,
     ToolbarSlot::TextRow,
 ];
-const OUTPUT_SLOTS: [ToolbarSlot; 2] = [ToolbarSlot::Pin, ToolbarSlot::Longshot];
-const FILE_SLOTS: [ToolbarSlot; 3] = [ToolbarSlot::Copy, ToolbarSlot::Save, ToolbarSlot::QuickSave];
+const OUTPUT_SLOTS: [ToolbarSlot; 4] = [
+    ToolbarSlot::Longshot,
+    ToolbarSlot::Record,
+    ToolbarSlot::Ocr,
+    ToolbarSlot::Pin,
+];
+const FILE_SLOTS: [ToolbarSlot; 4] = [
+    ToolbarSlot::Close,
+    ToolbarSlot::QuickSave,
+    ToolbarSlot::Save,
+    ToolbarSlot::Copy,
+];
 
 impl ToolbarGroup {
     pub const ALL: [ToolbarGroup; 5] = [
@@ -98,24 +109,30 @@ impl ToolbarGroup {
 /// 只留「B」会得到一个 26px 宽的第二行。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolbarSlot {
-    /// ADR 0036：移动选区（指针），框选完成后的缺省态。
+    /// 移动选区（指针），框选完成后的缺省态。
     Move,
     Tool(Tool),
     Color(usize),
-    /// 填充开关（EDT-1/EDT-14）。
+    /// 填充开关。
     Fill,
-    /// 线型（EDT-18）：实线 / 虚线 / 点划线。
+    /// 线型：实线 / 虚线 / 点划线。
     Line,
     Undo,
     Redo,
-    /// 文本第二行（EDT-4，字体族 / 粗体 / 斜体 / 字号）。
+    /// 文本第二行（字体族 / 粗体 / 斜体 / 字号）。
     TextRow,
+    /// 本地离线 OCR 识别与原位选字。
+    Ocr,
     Pin,
     Longshot,
+    /// 本地录屏（GIF / WebP / MP4）。
+    Record,
     Copy,
     Save,
-    /// 快速保存（OUT-2 / ADR 0041）：按模板路径直接落盘。
+    /// 快速保存：按模板路径直接落盘。
     QuickSave,
+    /// 关闭 / 取消截图（Esc 同效）。
+    Close,
 }
 
 impl ToolbarSlot {
@@ -138,6 +155,7 @@ impl ToolbarSlot {
             ToolbarSlot::Tool(Tool::Line) => "tool.line",
             ToolbarSlot::Tool(Tool::Ellipse) => "tool.ellipse",
             ToolbarSlot::Tool(Tool::Freehand) => "tool.freehand",
+            ToolbarSlot::Tool(Tool::Loupe) => "tool.loupe",
             ToolbarSlot::Color(0) => "color.1",
             ToolbarSlot::Color(1) => "color.2",
             ToolbarSlot::Color(2) => "color.3",
@@ -150,12 +168,15 @@ impl ToolbarSlot {
             ToolbarSlot::Undo => "edit.undo",
             ToolbarSlot::Redo => "edit.redo",
             ToolbarSlot::TextRow => "edit.text_row",
+            ToolbarSlot::Ocr => "output.ocr",
             ToolbarSlot::Pin => "output.pin",
             ToolbarSlot::Longshot => "output.longshot",
+            ToolbarSlot::Record => "output.record",
             ToolbarSlot::Copy => "file.copy",
             ToolbarSlot::Save => "file.save",
-            // ADR 0041 新元素：新增的稳定键，旧配置里不会出现（自动可见）
+            // 新元素：新增的稳定键，旧配置里不会出现（自动可见）
             ToolbarSlot::QuickSave => "file.quicksave",
+            ToolbarSlot::Close => "file.close",
         }
     }
 
@@ -173,9 +194,10 @@ impl ToolbarSlot {
             ToolbarSlot::Tool(Tool::Line) => "直线",
             ToolbarSlot::Tool(Tool::Ellipse) => "椭圆",
             ToolbarSlot::Tool(Tool::Freehand) => "手绘",
+            ToolbarSlot::Tool(Tool::Loupe) => "放大镜",
             ToolbarSlot::Color(0) => "颜色1",
             ToolbarSlot::Color(1) => "颜色2",
-            // EDT-19：第 3 格是渐变色块（2 个纯色 + 1 个渐变）
+            // 第 3 格是渐变色块（2 个纯色 + 1 个渐变）
             ToolbarSlot::Color(2) => "渐变",
             ToolbarSlot::Color(_) => "颜色",
             ToolbarSlot::Fill => "填充",
@@ -184,12 +206,15 @@ impl ToolbarSlot {
             ToolbarSlot::Redo => "重做",
             // 第二行整行（字体族 / B / I / 字号）：多列布局里只能取短名，组头「编辑」提供上下文
             ToolbarSlot::TextRow => "字体行",
+            ToolbarSlot::Ocr => "识字",
             ToolbarSlot::Pin => "贴图",
             ToolbarSlot::Longshot => "长截图",
+            ToolbarSlot::Record => "录屏",
             ToolbarSlot::Copy => "复制",
             ToolbarSlot::Save => "保存",
             // 5 列单元格只放得下 3 个字，「快速保存」会撑破标签区（有量宽单测守门），故用短名
             ToolbarSlot::QuickSave => "快存",
+            ToolbarSlot::Close => "关闭",
         }
     }
 
@@ -201,8 +226,8 @@ impl ToolbarSlot {
             ToolbarSlot::Fill | ToolbarSlot::Line | ToolbarSlot::Undo | ToolbarSlot::Redo | ToolbarSlot::TextRow => {
                 ToolbarGroup::Edit
             }
-            ToolbarSlot::Pin | ToolbarSlot::Longshot => ToolbarGroup::Output,
-            ToolbarSlot::Copy | ToolbarSlot::Save | ToolbarSlot::QuickSave => ToolbarGroup::File,
+            ToolbarSlot::Ocr | ToolbarSlot::Pin | ToolbarSlot::Longshot | ToolbarSlot::Record => ToolbarGroup::Output,
+            ToolbarSlot::Copy | ToolbarSlot::Save | ToolbarSlot::QuickSave | ToolbarSlot::Close => ToolbarGroup::File,
         }
     }
 }
@@ -218,7 +243,7 @@ pub enum GroupState {
     None,
 }
 
-/// 工具栏可见性配置：只存隐藏集合，默认全可见（EDT-16）。
+/// 工具栏可见性配置：只存隐藏集合，默认全可见。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolbarConfig {
@@ -232,7 +257,7 @@ impl ToolbarConfig {
         !self.hidden.iter().any(|k| k == slot.key())
     }
 
-    /// 迁移（EDT-19）：颜色组从 5 格缩到 2 纯色 + 1 渐变，第 3 格语义变了（颜色3 → 渐变），
+    /// 迁移：颜色组从 5 格缩到 2 纯色 + 1 渐变，第 3 格语义变了（颜色3 → 渐变），
     /// 旧隐藏键不能把新功能藏掉；第 4 / 5 格已不存在。
     pub fn migrate_swatch_keys(&mut self) {
         self.hidden
@@ -328,6 +353,7 @@ mod tests {
         assert_eq!(ToolbarSlot::TextRow.key(), "edit.text_row");
         assert_eq!(ToolbarSlot::Longshot.key(), "output.longshot");
         assert_eq!(ToolbarSlot::Save.key(), "file.save");
+        assert_eq!(ToolbarSlot::Close.key(), "file.close");
     }
 
     /// 默认全可见（用户不动设置时界面与没有这个功能时一致）。

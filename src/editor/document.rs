@@ -1,29 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 编辑文档（EDT-7）：对象列表 + 快照式撤销/重做。
+//! 编辑文档：对象列表 + 快照式撤销/重做。
 //!
 //! 快照式（每次编辑保存整份对象列表）而非逆操作命令：
 //! 对象数量少（每个约 40 字节，文本对象共享字符串），快照成本可忽略，
 //! 且不会出现逆操作实现的隐蔽错误。
 //!
 //! 例外是手绘笔画（`Kind::Freehand`）：点列长度随用户手势增长，所以点列用 `Arc` 共享——
-//! 快照克隆只加引用计数，只有被编辑的那一笔才拷贝（见 ADR 0030 §3）。
+//! 快照克隆只加引用计数，只有被编辑的那一笔才拷贝。
 
 use super::Object;
 
 /// 撤销栈深度上限，防止长时间标注累积内存。
 pub const MAX_HISTORY: usize = 100;
 
+struct Snapshot {
+    objects: Vec<Object>,
+    offset: (i64, i64),
+}
+
 /// 编辑文档：对象列表 + 撤销/重做历史。
 #[derive(Default)]
 pub struct Document {
     objects: Vec<Object>,
-    undo: Vec<Vec<Object>>,
-    redo: Vec<Vec<Object>>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    offset: (i64, i64),
     /// `begin` 记录的快照，`commit` 时归档。
-    pending: Option<Vec<Object>>,
+    pending: Option<Snapshot>,
 }
 
 impl Document {
+    pub(crate) fn into_objects(self) -> Vec<Object> {
+        self.objects
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -51,7 +61,10 @@ impl Document {
 
     /// 开始一次可撤销编辑（拖拽/新建/编辑文本前调用）。
     pub fn begin(&mut self) {
-        self.pending = Some(self.objects.clone());
+        self.pending = Some(Snapshot {
+            objects: self.objects.clone(),
+            offset: self.offset,
+        });
     }
 
     /// 结束编辑：`changed` 为真时把 `begin` 时的快照压入撤销栈。
@@ -67,7 +80,7 @@ impl Document {
     }
 
     /// 直接提交一次变更（无 `begin` 的简单操作，如添加对象后立即归档）。
-    fn push_history(&mut self, before: Vec<Object>) {
+    fn push_history(&mut self, before: Snapshot) {
         self.undo.push(before);
         if self.undo.len() > MAX_HISTORY {
             self.undo.remove(0);
@@ -80,13 +93,15 @@ impl Document {
         self.objects.push(obj);
     }
 
-    /// 整体平移所有对象（选区平移时标注跟随，ADR 0036）。
+    /// 整体平移所有对象（选区平移时标注跟随）。
     /// **不进撤销栈**：选区位置本身不可撤销，若只把标注位置入历史，
     /// 撤销一次就会出现「选区已挪回、标注却没跟着回来」的错位。
     pub fn translate(&mut self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
         }
+        self.offset.0 += i64::from(dx);
+        self.offset.1 += i64::from(dy);
         for obj in &mut self.objects {
             obj.kind.translate(dx as f32, dy as f32);
         }
@@ -97,12 +112,34 @@ impl Document {
         self.objects.remove(index)
     }
 
+    /// 清空全部对象（不自动进历史，需调用方自行 `begin`/`commit`）。
+    pub fn clear(&mut self) {
+        self.objects.clear();
+    }
+
+    // 拖动时只移动当前对象，恢复历史时再补上两次快照之间的平移。
+    fn restore(&mut self, mut snapshot: Snapshot) -> Snapshot {
+        let delta = (
+            (self.offset.0 - snapshot.offset.0) as f32,
+            (self.offset.1 - snapshot.offset.1) as f32,
+        );
+        if delta != (0.0, 0.0) {
+            for obj in &mut snapshot.objects {
+                obj.kind.translate(delta.0, delta.1);
+            }
+        }
+        std::mem::swap(&mut self.objects, &mut snapshot.objects);
+        snapshot.offset = self.offset;
+        snapshot
+    }
+
     /// 撤销；返回是否有变化。
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(std::mem::replace(&mut self.objects, prev));
+        let displaced = self.restore(prev);
+        self.redo.push(displaced);
         true
     }
 
@@ -111,7 +148,8 @@ impl Document {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(std::mem::replace(&mut self.objects, next));
+        let displaced = self.restore(next);
+        self.undo.push(displaced);
         true
     }
 }
@@ -133,7 +171,7 @@ mod tests {
         }
     }
 
-    /// ADR 0036：选区平移时标注整体跟随，而且**不进撤销栈**：
+    /// 选区平移时标注整体跟随，而且**不进撤销栈**：
     /// 选区位置本身不可撤销，只把标注位置入历史会造成「框挪回来了、标注没跟着」的错位。
     #[test]
     fn translate_moves_every_object_without_history() {

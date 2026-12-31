@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 涂色（EDT-19）：纯色与三色标线性渐变。
+//! 涂色：纯色与三色标线性渐变。
 //! 从 `render::mod` 拆出，控制单文件规模；所有绘制入口都从这里取 `Paint`。
 
 use std::sync::{Arc, Mutex};
@@ -58,25 +58,30 @@ pub(crate) fn solid_paint(color: [u8; 4]) -> Paint<'static> {
     paint
 }
 
-/// 构造涂色：纯色走原路；带渐变时构造多色标 `LinearGradient`（EDT-19）。
+/// 构造涂色：纯色走原路；带渐变时构造多色标 `LinearGradient`。
 /// `a`→`b` 是**对象坐标**下的渐变方向（箭头 / 直线沿起点→终点，其余按包围盒长边）。
 ///
 /// **shader 不带变换**：`tiny-skia` 的 `fill_path` / `stroke_path` 会自己把绘制变换同时应用到
 /// 路径与 shader 上。这里再叠一份会在导出烘焙（非 identity 平移）时把渐变平移两次、落出画布，
 /// `Pad` 模式取端点色——屏幕上看着正常，导出就变成纯色。
 pub(crate) fn paint_of(style: &Style, a: Point, b: Point) -> Paint<'static> {
-    if let Some(shader) = style.gradient.as_ref().and_then(|g| gradient_shader(g, a, b)) {
+    let eff = style.effective_color();
+    if let Some(shader) = style
+        .gradient
+        .as_ref()
+        .and_then(|g| gradient_shader(&g.with_alpha(eff[3]), a, b))
+    {
         return Paint {
             shader,
             ..Default::default()
         };
     }
-    solid_paint(style.color)
+    solid_paint(eff)
 }
 
 /// 渐变方向取包围盒的**长边**：宽 ≥ 高 → 左→右，否则 上→下。
 /// 矩形 / 椭圆 / 手绘 / 序号徽标都走它：细描边（2–4px）让渐变沿长边完整走一遍，
-/// 三段颜色才看得见（对角线会把三色摊到四条边上，看起来只像两色，ADR 0043）。
+/// 三段颜色才看得见（对角线会把三色摊到四条边上，看起来只像两色）。
 pub(crate) fn box_span(x0: f32, y0: f32, x1: f32, y1: f32) -> (Point, Point) {
     let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
     if (x1 - x0) >= (y1 - y0) {
@@ -88,7 +93,7 @@ pub(crate) fn box_span(x0: f32, y0: f32, x1: f32, y1: f32) -> (Point, Point) {
 
 /// 三色标渐变着色器：先把色标在 **OKLab** 里重采样成几十段（`Gradient::sampled`），
 /// 再交给 tiny-skia——它只会在相邻 stop 间做 sRGB 线性插值，段足够短时误差不可见，
-/// 也就不会在段内穿出灰区（EDT-19）。
+/// 也就不会在段内穿出灰区。
 /// 起止点重合 / 色标非法时返回 `None`（调用方退回纯色）。
 fn gradient_shader(g: &Gradient, a: Point, b: Point) -> Option<Shader<'static>> {
     let stops: Vec<GradientStop> = sampled_cached(g, 48)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 文本对象辅助（EDT-4）：文本包围盒与内边距。
+//! 文本对象辅助：文本包围盒与内边距。
 //! 文本实际尺寸由渲染层测量（`crate::render::text::measure`）后缓存进 `Kind::Text::size`，
 //! 本模块只做几何运算，不依赖系统字体 API。
 

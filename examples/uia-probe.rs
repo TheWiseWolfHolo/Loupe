@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! UI Automation 探针（issue #62 二级 / 控件级捕捉的前期实测）。
+//! UI Automation 控件捕获探针。
 //!
 //! 目的：在动手实现「控件捕获」之前，先把 UIA 在这台机器上的真实表现量出来——
 //! 可用性（哪些程序能拿到子元素）、耗时（鼠标连续移动跟不跟得上）、坐标口径
@@ -7,24 +7,21 @@
 //!
 //! 用法（建议先 `chcp 65001`，否则中文窗口标题会乱码）：
 //! ```text
-//! cargo run --release --example uia-probe -- scan
-//! cargo run --release --example uia-probe -- follow [秒数，默认 30]
+//! cargo run --example uia-probe -- scan
+//! cargo run --example uia-probe -- follow [秒数，默认 30]
 //! ```
 //!
 //! - `scan`：遍历所有可见顶层窗口，按 DWM 扩展边框在中心 + 3×3 网格打点，输出每个窗口的
 //!   最深元素、祖先链深度、查询耗时与坐标偏差，末尾给出四条门槛的判定。
 //! - `follow`：每 200ms 打印光标下元素与祖先链（`Esc` 退出），用来量「鼠标连续移动」的真实开销。
 //!
-//! 四条门槛（跑完把结果记进 `docs/uia-probe.md`）：
+//! 评估标准：
 //! 1. `ElementFromPointBuildCache` 单次 p95 ≤ 30ms（交互 60fps 下不超过 2 帧）；
 //! 2. 祖先链 5 级累加 p95 ≤ 80ms（滚轮爬层级不能一顿一顿）；
 //! 3. 窗口级元素的矩形与 DWM 扩展边框误差 0px（UIA 与项目「统一物理像素」一致）；
 //! 4. ≥ 5 个常用程序能拿到比整窗更小的元素（否则这功能只是把整窗吸附重做一遍）。
 //!
 //! 另需实测：目标进程无响应时阻塞多久（配合 `examples/uia-hang.rs`，见其文档）。
-//!
-//! 注意：这是**一次性探针**，实测数据已记入 `docs/uia-probe.md`，不用于交付代码；
-//! 因此不遵守「单文件 ≤300 行」的源码约定（它的价值在于把每一轮实测原样保留下来）。
 
 use std::time::{Duration, Instant};
 
@@ -104,7 +101,7 @@ fn main() {
         return;
     }
     println!(
-        "探针进程：提权={}（AirSnip 本体是 requireAdministrator，所以这里的提权结果才是真实运行环境）",
+        "探针进程提权状态：{}（使用和 Loupe 相同的权限采样）",
         match is_elevated() {
             Some(true) => "是",
             Some(false) => "否",

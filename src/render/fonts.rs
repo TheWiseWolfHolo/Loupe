@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 系统字体族枚举（EDT-4）：DirectWrite 系统字体集 → 族名列表。
+//! 系统字体族枚举：DirectWrite 系统字体集 → 族名列表。
 //! 一次枚举后缓存（`OnceLock`），覆盖层字体面板每次重绘都读取缓存，不重复访问系统 API。
 //! 族名优先取中文名（zh-CN），其次英文名（en-US），最后取第一项；
 //! 过滤 `@` 开头的竖排别名（不可选作横排正文）。
@@ -75,10 +75,4 @@ mod tests {
         assert!(list.windows(2).all(|w| w[0] < w[1]), "族名应严格升序且不重复");
         assert!(list.iter().all(|n| !n.starts_with('@')), "不应含竖排别名");
     }
-}
-#[test]
-fn scratch_enum_timing() {
-    let t = std::time::Instant::now();
-    let n = crate::render::fonts::families().len();
-    eprintln!("字体枚举 {} 项：{:?}", n, t.elapsed());
 }

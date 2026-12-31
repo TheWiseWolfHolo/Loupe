@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 反馈用的系统信息（SYS-8）：设置「关于」页一键复制运行环境，用户粘到 issue 里。
+//! 反馈用的系统信息：设置「关于」页一键复制运行环境，用户粘到 issue 里。
 //!
 //! 采集在 `sys`（注册表 / 显示器 / DXGI）、排版在 `text`（一段紧凑文本，用于反馈 issue 的
 //! 「日志与补充信息」字段），本模块只负责串联与写剪贴板。
@@ -10,7 +10,7 @@ pub mod text;
 /// 生成反馈文本（Markdown）。关于页按钮与调试都走这一个入口。
 pub fn report(config: &crate::settings::Config) -> String {
     let info = sys::collect();
-    // 界面缩放实际系数要按光标所在显示器解析（与覆盖层同一套规则，ADR 0016）
+    // 界面缩放实际系数要按光标所在显示器解析（与覆盖层同一套规则）
     let scale = crate::overlay::ui::Ui::resolve(config.ui_scale).scale();
     text::render(&info, config, scale)
 }

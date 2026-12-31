@@ -1,45 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 文本位图缓冲（EDT-4）：DirectWrite 栅格化用的内存 DIB 与字形像素混合。
+//! 文本位图缓冲：DirectWrite 栅格化用的内存 DIB 与字形像素混合。
 //! 字形先以黑字白底画进 DIB，按反色覆盖度把目标色混合进 tiny_skia 像素图。
 
 use tiny_skia::{Pixmap, Transform};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    GetCurrentObject, GetDIBits, HBITMAP, HDC, OBJ_BITMAP, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, GetCurrentObject, GetDIBits, HBITMAP,
+    HDC, OBJ_BITMAP,
 };
 
 use crate::editor::Point;
 
-/// 创建位图渲染目标使用的（w×h 32bpp top-down）内存 DIB 的 DC 与位图。
-pub(super) fn create_dib(w: u32, h: u32) -> Option<(HDC, HBITMAP)> {
+/// 创建供 `IDWriteGdiInterop::CreateBitmapRenderTarget` 使用的轻量模板内存 DC。
+/// `CreateBitmapRenderTarget` 内部会自建目标位图，无需额外分配未使用的 `CreateDIBSection`，
+/// 避免选入位图后以错误顺序释放导致的永久 GDI `HBITMAP` 句柄泄漏。
+pub(super) fn create_template_dc() -> Option<HDC> {
     unsafe {
         let dc = CreateCompatibleDC(None);
-        if dc.0.is_null() {
-            return None;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            bmiColors: [Default::default()],
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        match CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(bmp) => {
-                let _ = SelectObject(dc, bmp.into());
-                Some((dc, bmp))
-            }
-            Err(_) => {
-                let _ = DeleteDC(dc);
-                None
-            }
-        }
+        (!dc.0.is_null()).then_some(dc)
     }
 }
 
@@ -100,7 +77,9 @@ pub(super) fn blend_glyphs(
     for y in 0..ch {
         let sy = oy + y as f32;
         for x in 0..cw {
-            let cov = 255 - px[y as usize * stride + x as usize * 4];
+            let p = y as usize * stride + x as usize * 4;
+            let lum = (u32::from(px[p]) + u32::from(px[p + 1]) + u32::from(px[p + 2])) / 3;
+            let cov = (255 - lum) as u8;
             if cov == 0 {
                 continue;
             }
@@ -116,12 +95,18 @@ pub(super) fn blend_glyphs(
     }
 }
 
-/// 单像素混合：`cov`（0-255）为字形覆盖度；目标 alpha 恒为不透明。
-fn blend_one(d: &mut [u8], color: [u8; 4], cov: u8) {
-    let a = color[3] as u32 * cov as u32 / 255;
-    let inv = 255 - a;
-    for c in 0..3 {
-        d[c] = ((d[c] as u32 * inv + color[c] as u32 * a) / 255) as u8;
+/// 预乘 Porter-Duff `SourceOver` 单像素混合：
+/// 不透明底上与传统直混等价；透明/半透明画布（不规则选区、透明贴图）上正确累加 alpha，消除黑边暗晕。
+pub(super) fn blend_one(d: &mut [u8], color: [u8; 4], cov: u8) {
+    let sa = (u32::from(color[3]) * u32::from(cov) + 127) / 255;
+    if sa == 0 {
+        return;
     }
-    d[3] = 255;
+    let inv = 255 - sa;
+    for c in 0..3 {
+        let src_premul = (u32::from(color[c]) * sa + 127) / 255;
+        let dst_term = (u32::from(d[c]) * inv + 127) / 255;
+        d[c] = (src_premul + dst_term).min(255) as u8;
+    }
+    d[3] = (sa + (u32::from(d[3]) * inv + 127) / 255).min(255) as u8;
 }

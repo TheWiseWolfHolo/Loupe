@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 圆角半径的读写与收敛（EDT-1/EDT-5/EDT-6/EDT-9）：矩形与三类区域对象共用同一套规则。
+//! 圆角半径的读写与收敛：矩形与三类区域对象共用同一套规则。
 //!
 //! 圆角不再由工具栏开关控制，而是选中对象后拖内侧角的**圆角控制柄**直接调
 //! （见 `overlay::objedit`）。上限取短边一半 —— 与 `render` 里圆角路径的收敛规则一致，
@@ -83,6 +83,7 @@ mod tests {
                     b: pb,
                     radius: 16.0,
                     corner,
+                    mode: crate::editor::BlurMode::Gaussian,
                 },
             ),
             ("聚光", Kind::Glow { a: pa, b: pb, corner }),

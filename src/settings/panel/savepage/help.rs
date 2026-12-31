@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 「变量说明」浮层（OUT-2 / ADR 0041）：列出全部可用变量与含义。
-//! 表格与替换器共用 `output::quick::VARS` 一张表，加一个变量不需要改两处。
-//! 浮层贴「变量说明」按钮下方、右对齐内容区右缘，塞不下翻到上方。
+//! 「变量说明」浮层：等宽变量名 + 无衬线释义双列排布。
 
 use tiny_skia::Pixmap;
 
 use crate::output::quick::VARS;
 use crate::overlay::geometry::SelRect;
-use crate::overlay::shape::rounded_rect;
-use crate::render::text as dwrite;
+use crate::render::text::{self as dwrite, FontSpec};
+use crate::theme::chrome::{ShadowStyle, draw_editorial_card};
 
 use super::super::Panel;
 use super::super::controls::{Item, RowId, W};
-use super::super::draw::draw_text;
+use super::super::draw::draw_spec_vcenter;
 
 /// 「变量说明」浮层的矩形：贴在按钮下方，右对齐内容区右缘，塞不下翻到上方。
 pub(super) fn help_rect(panel: &Panel) -> Option<SelRect> {
@@ -22,16 +20,20 @@ pub(super) fn help_rect(panel: &Panel) -> Option<SelRect> {
         _ => None,
     })?;
     let s = panel.scale;
-    let size = 14.0 * s;
-    let spec = dwrite::FontSpec::new(size);
-    let mut w: f32 = 0.0;
-    for (name, desc) in VARS {
-        let line = format!("{name}    {desc}");
-        w = w.max(dwrite::measure(&line, &spec).0);
-    }
-    let line_h = (20.0 * s) as i32;
+    let mono = FontSpec::mono_medium(13.0 * s);
+    let ui = FontSpec::ui(13.0 * s);
+    let gap = 16.0 * s;
+    let var_col = VARS
+        .iter()
+        .map(|(n, _)| dwrite::measure(n, &mono).0)
+        .fold(0.0f32, f32::max);
+    let desc_col = VARS
+        .iter()
+        .map(|(_, d)| dwrite::measure(d, &ui).0)
+        .fold(0.0f32, f32::max);
+    let line_h = (22.0 * s) as i32;
     let pad = (12.0 * s) as i32;
-    let bw = (w as i32 + pad * 2).min((W as f32 * s) as i32 - 2 * pad);
+    let bw = ((var_col + gap + desc_col).ceil() as i32 + pad * 2).min((W as f32 * s) as i32 - 2 * pad);
     let bh = line_h * VARS.len() as i32 + pad * 2;
     let right = anchor.x + anchor.w;
     let bottom_limit = layout.height - pad;
@@ -48,7 +50,7 @@ pub(super) fn help_rect(panel: &Panel) -> Option<SelRect> {
     })
 }
 
-/// 画「变量说明」浮层（画在所有行之上，避免被后续行覆盖）。
+/// 画「变量说明」浮层。
 pub(in crate::settings::panel) fn draw_help(pixmap: &mut Pixmap, panel: &Panel) {
     if !panel.var_help {
         return;
@@ -58,20 +60,19 @@ pub(in crate::settings::panel) fn draw_help(pixmap: &mut Pixmap, panel: &Panel) 
     };
     let p = panel.palette;
     let s = panel.scale;
-    rounded_rect(
-        pixmap,
-        rect,
-        (8.0 * s) as f32,
-        [p.bg[0], p.bg[1], p.bg[2], 255],
-        Some(p.border),
-    );
-    let size = 14.0 * s;
+    draw_editorial_card(pixmap, rect, 10.0 * s, p, s, ShadowStyle::Compact);
+    let mono = FontSpec::mono_medium(13.0 * s);
+    let ui = FontSpec::ui(13.0 * s);
     let pad = (12.0 * s) as i32;
-    let line_h = (20.0 * s) as i32;
+    let line_h = (22.0 * s) as i32;
+    let var_col = VARS
+        .iter()
+        .map(|(n, _)| dwrite::measure(n, &mono).0)
+        .fold(0.0f32, f32::max);
+    let desc_x = rect.x as f32 + pad as f32 + var_col + 16.0 * s;
     for (i, (name, desc)) in VARS.iter().enumerate() {
-        let line = format!("{name}    {desc}");
-        let x = rect.x + pad;
         let y = rect.y + pad + i as i32 * line_h;
-        draw_text(pixmap, x as f32, y as f32, &line, size, p.text);
+        draw_spec_vcenter(pixmap, (rect.x + pad) as f32, y, line_h, name, &mono, p.accent_text);
+        draw_spec_vcenter(pixmap, desc_x, y, line_h, desc, &ui, p.text_dim);
     }
 }

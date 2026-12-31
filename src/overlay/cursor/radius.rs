@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 圆角光标（EDT-1）：圆弧 + 拖拽提示点，Win32 没有「调圆角」的内置光标。
-//! 画布尺寸随显示器 DPI 缩放（CAP-5）。
+//! 圆角光标：圆弧 + 拖拽提示点，Win32 没有「调圆角」的内置光标。
+//! 画布尺寸随显示器 DPI 缩放。
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyCursor,
 use super::super::ui::Ui;
 use super::CANVAS_BASE;
 
-/// 圆角光标（EDT-1）：圆弧 + 拖拽提示点，Win32 没有「调圆角」的内置光标。
+/// 圆角光标：圆弧 + 拖拽提示点，Win32 没有「调圆角」的内置光标。
 pub(super) fn radius_cursor(ui: Ui) -> HCURSOR {
     let size = ui.px(CANVAS_BASE);
     let cached = RADIUS_CURSOR.load(Ordering::Relaxed);
@@ -134,7 +134,9 @@ mod tests {
             let mut px = vec![0u8; (s * s * 4) as usize];
             paint_radius(&mut px, s);
             let count = |rgb: [u8; 3]| {
-                px.chunks_exact(4)
+                px.as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|p| p[0] == rgb[2] && p[1] == rgb[1] && p[2] == rgb[0] && p[3] == 255)
                     .count()
             };

@@ -1,1 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960"><path fill="currentColor" d="m256-240-56-56 384-384H240v-80h480v480h-80v-344L256-240Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path fill="currentColor" opacity="0.2" data-layer="tone" d="M 17.9 6.1 V 15.6875 L 8.3125 6.1 Z"/>
+  <path fill="currentColor" d="M 17.9 5.3625 H 8.3125 a 0.7375 0.7375 0 0 0 -0.5218 1.2593 L 12.0636 10.8938 L 5.5782 17.3782 a 0.7375 0.7375 0 0 0 1.0436 1.0436 L 13.1062 11.9364 l 4.272 4.2729 A 0.7375 0.7375 0 0 0 18.6375 15.6875 V 6.1 A 0.7375 0.7375 0 0 0 17.9 5.3625 Z m -0.7375 8.5449 l -3.5345 -3.5345 h 0 L 10.0926 6.8375 H 17.1625 Z"/>
+</svg>

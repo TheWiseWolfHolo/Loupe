@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 抓屏（CAP-1）：一次性抓取全部虚拟屏幕（含负坐标/混合 DPI 布局，CAP-5）。
+//! 抓屏：一次性抓取全部虚拟屏幕（含负坐标/混合 DPI 布局）。
 //!
-//! HDR 桌面下走 DXGI Desktop Duplication 取 FP16 帧再色调映射（`hdr`，issue #75）；
+//! HDR 桌面下走 DXGI Desktop Duplication 取 FP16 帧再色调映射（`hdr`）；
 //! 纯 SDR 环境仍用 `BitBlt`（`CAPTUREBLT`），更快且行为已验证。
 //! 两条路径输出同为 BGRA→RGBA 后的像素数据，供 tiny-skia 使用。
 
 mod hdr;
 pub(crate) mod hdr_display;
+pub mod protected;
 mod region;
 mod tonemap;
 
@@ -17,7 +18,7 @@ use std::ptr::null_mut;
 
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY, SelectObject,
+    DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -37,19 +38,13 @@ pub struct CapturedScreen {
     pub rgba: Vec<u8>,
 }
 
-/// 按 u32 批量交换 R/B 通道（BGRA ↔ RGBA），比逐字节快数倍。
+/// 逐像素交换，无需假设字节切片具有 u32 对齐。
 fn swap_rb(buf: &mut [u8]) {
-    let n = buf.len() / 4;
-    unsafe {
-        let p = buf.as_mut_ptr() as *mut u32;
-        for i in 0..n {
-            let v = *p.add(i);
-            *p.add(i) = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
-        }
+    for pixel in buf.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
     }
 }
 
-/// 大缓冲区多线程交换 R/B（目标地址用 usize 传递，裸指针不满足 Send）。
 fn swap_rb_parallel(buf: &mut [u8]) {
     let n = buf.len() / 4;
     let workers = if buf.len() >= 1 << 20 {
@@ -64,25 +59,20 @@ fn swap_rb_parallel(buf: &mut [u8]) {
         swap_rb(buf);
         return;
     }
-    let addr = buf.as_mut_ptr() as usize;
-    let chunk = n.div_ceil(workers);
+    let chunk = n.div_ceil(workers) * 4;
     std::thread::scope(|s| {
-        for start in (0..n).step_by(chunk.max(1)) {
-            let count = (n - start).min(chunk);
-            s.spawn(move || {
-                let p = addr as *mut u32;
-                for i in start..start + count {
-                    let v = unsafe { *p.add(i) };
-                    unsafe {
-                        *p.add(i) = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
-                    }
-                }
-            });
+        let mut parts = buf.chunks_mut(chunk);
+        let first = parts.next();
+        for part in parts {
+            s.spawn(move || swap_rb(part));
+        }
+        if let Some(first) = first {
+            swap_rb(first);
         }
     });
 }
 
-/// 抓取屏幕指定区域（长截图逐帧采集视口用，LNG-2/3）。
+/// 抓取屏幕指定区域（长截图逐帧采集视口用）。
 /// 屏幕坐标为物理像素；区域越界部分自动裁切（BitBlt 源在屏幕外返回黑像素）。
 ///
 /// HDR 模式下走 DDA + 色调映射（否则长截图同样会过曝），纯 SDR 仍用 BitBlt。
@@ -97,11 +87,39 @@ pub fn capture_region(x: i32, y: i32, w: u32, h: u32) -> Result<CapturedScreen, 
     capture_region_bitblt(x, y, w, h, false)
 }
 
+/// 一次性抓取桌面区域，包含分层窗口并兼容跨显示器的混合 HDR 布局。
+pub(crate) fn capture_desktop_region(x: i32, y: i32, w: u32, h: u32) -> Result<CapturedScreen, String> {
+    let Some(screen) = hdr::capture_desktop_region(x, y, w, h) else {
+        return capture_region_bitblt(x, y, w, h, true);
+    };
+    screen
+}
+
 /// GDI `BitBlt` 抓取指定区域。
 ///
 /// `captureblt` 为 `true` 时带 `CAPTUREBLT`（把分层窗口一并抓入，整屏截图用）；
 /// 长截图逐帧采集用 `false`（更快，且不需要额外的合成层）。
 fn capture_region_bitblt(x: i32, y: i32, w: u32, h: u32, captureblt: bool) -> Result<CapturedScreen, String> {
+    let mut rgba = capture_region_bgra(x, y, w, h, captureblt)?;
+    swap_rb_parallel(&mut rgba);
+    Ok(CapturedScreen {
+        width: w,
+        height: h,
+        origin_x: x,
+        origin_y: y,
+        rgba,
+    })
+}
+
+/// 只冻结并复制顶向下的 GDI 像素。步骤记录在钩子线程使用此入口，颜色转换留给工作线程。
+pub(crate) fn capture_region_bgra(x: i32, y: i32, w: u32, h: u32, captureblt: bool) -> Result<Vec<u8>, String> {
+    if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
+        return Err("抓屏区域尺寸无效".into());
+    }
+    let len = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("抓屏区域尺寸溢出")? as usize;
     unsafe {
         let hdc_screen = GetDC(None);
         if hdc_screen.0.is_null() {
@@ -135,31 +153,32 @@ fn capture_region_bitblt(x: i32, y: i32, w: u32, h: u32, captureblt: bool) -> Re
             }
         };
 
-        let _ = SelectObject(hdc_mem, hbmp.into());
+        let previous = SelectObject(hdc_mem, hbmp.into());
         let rop = if captureblt { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
-        if BitBlt(hdc_mem, 0, 0, w as i32, h as i32, Some(hdc_screen), x, y, rop).is_err() {
+        if previous.0.is_null()
+            || bits.is_null()
+            || BitBlt(hdc_mem, 0, 0, w as i32, h as i32, Some(hdc_screen), x, y, rop).is_err()
+            || !GdiFlush().as_bool()
+        {
+            let _ = SelectObject(hdc_mem, previous);
             let _ = DeleteObject(hbmp.into());
             let _ = DeleteDC(hdc_mem);
             let _ = ReleaseDC(None, hdc_screen);
             return Err("BitBlt 失败".into());
         }
 
-        let len = (w * h * 4) as usize;
-        let mut rgba = vec![0u8; len];
-        std::ptr::copy_nonoverlapping(bits as *const u8, rgba.as_mut_ptr(), len);
-        swap_rb_parallel(&mut rgba);
+        // BI_RGB 的第四字节没有透明度语义，桌面合成内容应始终不透明。
+        let mut pixels = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
 
+        let _ = SelectObject(hdc_mem, previous);
         let _ = DeleteObject(hbmp.into());
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
 
-        Ok(CapturedScreen {
-            width: w,
-            height: h,
-            origin_x: x,
-            origin_y: y,
-            rgba,
-        })
+        Ok(pixels)
     }
 }
 
@@ -186,85 +205,9 @@ fn capture_virtual_screen_bitblt() -> Result<CapturedScreen, String> {
             return Err("虚拟屏幕尺寸为 0，无法抓屏".into());
         }
 
-        let hdc_screen = GetDC(None);
-        if hdc_screen.0.is_null() {
-            return Err("GetDC 失败".into());
-        }
-        let hdc_mem = CreateCompatibleDC(None);
-        if hdc_mem.0.is_null() {
-            let _ = ReleaseDC(None, hdc_screen);
-            return Err("CreateCompatibleDC 失败".into());
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: vw as i32,
-                biHeight: -(vh as i32), // 自上而下
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            bmiColors: [Default::default()],
-        };
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let hbmp = match CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(hbmp) => hbmp,
-            Err(e) => {
-                let _ = DeleteDC(hdc_mem);
-                let _ = ReleaseDC(None, hdc_screen);
-                return Err(format!("CreateDIBSection 失败：{e}"));
-            }
-        };
-
-        let _ = SelectObject(hdc_mem, hbmp.into());
-        let timing = std::env::var_os("AIRSNIP_TIMING").is_some();
-        let t_blt = std::time::Instant::now();
-        if BitBlt(
-            hdc_mem,
-            0,
-            0,
-            vw as i32,
-            vh as i32,
-            Some(hdc_screen),
-            vx,
-            vy,
-            SRCCOPY | CAPTUREBLT,
-        )
-        .is_err()
-        {
-            let _ = DeleteObject(hbmp.into());
-            let _ = DeleteDC(hdc_mem);
-            let _ = ReleaseDC(None, hdc_screen);
-            return Err("BitBlt 失败".into());
-        }
-        let blt = t_blt.elapsed();
-
-        let t_copy = std::time::Instant::now();
-        let len = (vw * vh * 4) as usize;
-        let mut rgba = vec![0u8; len];
-        std::ptr::copy_nonoverlapping(bits as *const u8, rgba.as_mut_ptr(), len);
-        // BGRA（DIB）→ RGBA：批量交换 R/B（截图 alpha 不透明，预乘与直通相同）
-        swap_rb_parallel(&mut rgba);
-        let copy = t_copy.elapsed();
-        if timing {
-            eprintln!("[airsnip] BitBlt {blt:?}，拷贝+交换 {copy:?}");
-        }
-
-        let _ = DeleteObject(hbmp.into());
-        let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(None, hdc_screen);
-
-        let result = Ok(CapturedScreen {
-            width: vw,
-            height: vh,
-            origin_x: vx,
-            origin_y: vy,
-            rgba,
-        });
-        if std::env::var_os("AIRSNIP_TIMING").is_some() {
-            eprintln!("[airsnip] 抓屏耗时 {:?}", t0.elapsed());
+        let result = capture_region_bitblt(vx, vy, vw, vh, true);
+        if std::env::var_os("LOUPE_TIMING").is_some() {
+            eprintln!("[loupe] 抓屏耗时 {:?}", t0.elapsed());
         }
         result
     }

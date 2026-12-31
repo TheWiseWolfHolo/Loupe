@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 快捷键行元数据表（issue #140 / ADR 0041）：布局 / 键帽显示 / 冲突检测 / 捕获写回 /
+//! 快捷键行元数据表：布局 / 键帽显示 / 冲突检测 / 捕获写回 /
 //! 清空都由这一张表驱动。类型与访问器在 `super`，这里只有数据。
 //! 新增一行 = `RowId` 加变体 + 本表加一项（**并填上它的 `group`**，
 //! 漏填会被 `every_key_row_belongs_to_exactly_one_group` 拦下）。
@@ -7,8 +7,8 @@
 
 use super::super::RowId;
 use super::{KeyGroup, KeyRowSpec};
-/// 快捷键行元数据（顺序即界面顺序：**同组内相邻**，组与组之间由子页签分隔，ADR 0041）。
-pub const KEY_ROWS: [KeyRowSpec; 20] = [
+/// 快捷键行元数据（顺序即界面顺序：**同组内相邻**，组与组之间由子页签分隔）。
+pub const KEY_ROWS: [KeyRowSpec; 28] = [
     // ── 子页签「截图」─────────────────────────────────────────────
     KeyRowSpec::hotkey(
         RowId::HotkeyShot,
@@ -32,7 +32,7 @@ pub const KEY_ROWS: [KeyRowSpec; 20] = [
             cfg.hotkey.recapture_modifiers = mods;
         },
     ),
-    // 快速选区（ADR 0040）：全屏 / 上次区域，覆盖层内、无修饰键
+    // 快速选区：全屏 / 上次区域，覆盖层内、无修饰键
     KeyRowSpec::plain(
         RowId::HotkeyFullscreen,
         "全屏",
@@ -48,8 +48,8 @@ pub const KEY_ROWS: [KeyRowSpec; 20] = [
         |cfg, vk, _| cfg.hotkey.last_area_key = vk,
     ),
     // ── 子页签「输出」─────────────────────────────────────────────
-    // 保存 / 快速保存（OUT-2 / ADR 0041）：覆盖层内生效的带修饰键组合，
-    // 与无修饰的「长截图 S」共存（不同修饰键 = 不同动作）。
+    // 保存 / 快速保存：覆盖层内生效的带修饰键组合，
+    // 与无修饰的「长截图 L」共存（不同修饰键 = 不同动作）。
     KeyRowSpec::combo(
         RowId::HotkeySave,
         "保存",
@@ -101,7 +101,8 @@ pub const KEY_ROWS: [KeyRowSpec; 20] = [
         |cfg, vk, _| cfg.hotkey.longshot_key = vk,
     ),
     // ── 子页签「工具」─────────────────────────────────────────────
-    // ADR 0036：移动（指针）键排在工具键之前——它才是框选完成后的缺省态
+    // 移动（指针）键排在工具键之前——它才是框选完成后的缺省态；
+    // 其余工具按 PixPin 视觉顺序 1..0 排列。
     KeyRowSpec::plain(
         RowId::ToolMove,
         "移动",
@@ -117,46 +118,11 @@ pub const KEY_ROWS: [KeyRowSpec; 20] = [
         |cfg, vk, _| cfg.tool_keys.rect = vk,
     ),
     KeyRowSpec::plain(
-        RowId::ToolArrow,
-        "箭头",
+        RowId::ToolEllipse,
+        "椭圆",
         KeyGroup::Tools,
-        |_, tk| (tk.arrow, 0),
-        |cfg, vk, _| cfg.tool_keys.arrow = vk,
-    ),
-    KeyRowSpec::plain(
-        RowId::ToolText,
-        "文本",
-        KeyGroup::Tools,
-        |_, tk| (tk.text, 0),
-        |cfg, vk, _| cfg.tool_keys.text = vk,
-    ),
-    KeyRowSpec::plain(
-        RowId::ToolBlur,
-        "模糊",
-        KeyGroup::Tools,
-        |_, tk| (tk.blur, 0),
-        |cfg, vk, _| cfg.tool_keys.blur = vk,
-    ),
-    KeyRowSpec::plain(
-        RowId::ToolHighlight,
-        "荧光笔",
-        KeyGroup::Tools,
-        |_, tk| (tk.highlight, 0),
-        |cfg, vk, _| cfg.tool_keys.highlight = vk,
-    ),
-    KeyRowSpec::plain(
-        RowId::ToolGlow,
-        "聚光灯",
-        KeyGroup::Tools,
-        |_, tk| (tk.glow, 0),
-        |cfg, vk, _| cfg.tool_keys.glow = vk,
-    ),
-    KeyRowSpec::plain(
-        RowId::ToolNumber,
-        "序号",
-        KeyGroup::Tools,
-        |_, tk| (tk.number, 0),
-        |cfg, vk, _| cfg.tool_keys.number = vk,
+        |_, tk| (tk.ellipse, 0),
+        |cfg, vk, _| cfg.tool_keys.ellipse = vk,
     ),
     KeyRowSpec::plain(
         RowId::ToolLine,
@@ -166,11 +132,11 @@ pub const KEY_ROWS: [KeyRowSpec; 20] = [
         |cfg, vk, _| cfg.tool_keys.line = vk,
     ),
     KeyRowSpec::plain(
-        RowId::ToolEllipse,
-        "椭圆",
+        RowId::ToolArrow,
+        "箭头",
         KeyGroup::Tools,
-        |_, tk| (tk.ellipse, 0),
-        |cfg, vk, _| cfg.tool_keys.ellipse = vk,
+        |_, tk| (tk.arrow, 0),
+        |cfg, vk, _| cfg.tool_keys.arrow = vk,
     ),
     KeyRowSpec::plain(
         RowId::ToolFreehand,
@@ -178,5 +144,129 @@ pub const KEY_ROWS: [KeyRowSpec; 20] = [
         KeyGroup::Tools,
         |_, tk| (tk.freehand, 0),
         |cfg, vk, _| cfg.tool_keys.freehand = vk,
+    ),
+    KeyRowSpec::plain(
+        RowId::ToolHighlight,
+        "荧光笔",
+        KeyGroup::Tools,
+        |_, tk| (tk.highlight, 0),
+        |cfg, vk, _| cfg.tool_keys.highlight = vk,
+    ),
+    KeyRowSpec::plain(
+        RowId::ToolBlur,
+        "模糊",
+        KeyGroup::Tools,
+        |_, tk| (tk.blur, 0),
+        |cfg, vk, _| cfg.tool_keys.blur = vk,
+    ),
+    KeyRowSpec::plain(
+        RowId::ToolText,
+        "文本",
+        KeyGroup::Tools,
+        |_, tk| (tk.text, 0),
+        |cfg, vk, _| cfg.tool_keys.text = vk,
+    ),
+    KeyRowSpec::plain(
+        RowId::ToolNumber,
+        "序号",
+        KeyGroup::Tools,
+        |_, tk| (tk.number, 0),
+        |cfg, vk, _| cfg.tool_keys.number = vk,
+    ),
+    KeyRowSpec::plain(
+        RowId::ToolGlow,
+        "聚光灯",
+        KeyGroup::Tools,
+        |_, tk| (tk.glow, 0),
+        |cfg, vk, _| cfg.tool_keys.glow = vk,
+    ),
+    // 子页签「全局」
+    KeyRowSpec::hotkey(
+        RowId::HotkeyTogglePins,
+        "显示/隐藏贴图",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.toggle_pins_key, hk.toggle_pins_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.toggle_pins_key = vk;
+            cfg.hotkey.toggle_pins_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeyRecord,
+        "录屏",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.record_key, hk.record_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.record_key = vk;
+            cfg.hotkey.record_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeyRestorePin,
+        "恢复贴图",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.restore_pin_key, hk.restore_pin_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.restore_pin_key = vk;
+            cfg.hotkey.restore_pin_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeyCustomShot,
+        "自定义截图",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.custom_shot_key, hk.custom_shot_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.custom_shot_key = vk;
+            cfg.hotkey.custom_shot_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeyLivePin,
+        "窗口实时贴图",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.live_pin_key, hk.live_pin_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.live_pin_key = vk;
+            cfg.hotkey.live_pin_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeyTopmost,
+        "窗口置顶",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.topmost_key, hk.topmost_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.topmost_key = vk;
+            cfg.hotkey.topmost_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeySteps,
+        "步骤记录",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.steps_key, hk.steps_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.steps_key = vk;
+            cfg.hotkey.steps_modifiers = mods;
+        },
+    ),
+    KeyRowSpec::hotkey(
+        RowId::HotkeyExplorerPin,
+        "资源管理器贴图",
+        KeyGroup::Global,
+        false,
+        |hk, _| (hk.explorer_pin_key, hk.explorer_pin_modifiers),
+        |cfg, vk, mods| {
+            cfg.hotkey.explorer_pin_key = vk;
+            cfg.hotkey.explorer_pin_modifiers = mods;
+        },
     ),
 ];

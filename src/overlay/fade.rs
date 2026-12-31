@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 覆盖层淡入（CAP-2 显示动画）：窗口显示后把**整窗常量 alpha** 从 0 推到 255，120ms / 8 帧。
+//! 覆盖层淡入（显示动画）：窗口显示后把**整窗常量 alpha** 从 0 推到 255，120ms / 8 帧。
 //! 走 `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`：每帧只有一次 API 调用、
 //! 零像素成本（由 DWM 混合），不像 GDI 逐帧混合那样每帧要重贴一次全屏（4K 下每帧 ~25ms 会卡）。
 //!
@@ -31,8 +31,15 @@ fn alpha_at(step: u32) -> u8 {
 
 impl super::Overlay {
     /// 显示**之前**调用：加分层样式并把 alpha 置 0，再启动一次性定时器链。
-    /// 失败（`SetTimer` 返回 0）就直接收尾成不透明，宁可不淡入也不能让窗口一直是透明的。
+    /// 若系统关闭了动画效果（减少动态效果）或 `SetTimer` 失败，则直接保持不透明。
     pub(super) fn begin_fade(&mut self) {
+        if crate::theme::chrome::effective_duration_ms(TICK_MS * STEPS) == 0 {
+            self.fade_step = STEPS;
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), super::wndproc::WM_FOCUS_OVERLAY, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);

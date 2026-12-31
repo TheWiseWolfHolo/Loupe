@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 鼠标与绘制交互（CAP-2、EDT-1/2/3/7、ADR 0036）：框选、八向缩放、平移选区（空格 / 移动态直接拖）、
-//! 选区内绘制标注、选中对象的拖动与缩放。命中优先级由 `pick::pick_target` 统一给出（ADR 0023）：
+//! 鼠标与绘制交互：框选、八向缩放、平移选区（空格 / 移动态直接拖）、
+//! 选区内绘制标注、选中对象的拖动与缩放。命中优先级由 `pick::pick_target` 统一给出：
 //! 对象手柄 > 曲线控制柄 > 选区手柄 > 空格移动选区 > 移动态（对象 / 选区平移）
 //! > Ctrl + 对象本体 > 选中对象包围框边缘 > 对象内部（绘制，薄位移松手则选中）> 空白处绘制。
-//! 对象手柄与几何变换见 `objedit`；命中判定见 `pick`，绘制草稿见 `draft`，鼠标按下/移动/松开接线见 `mouse`。
+//! > 对象手柄与几何变换见 `objedit`；命中判定见 `pick`，绘制草稿见 `draft`，鼠标按下/移动/松开接线见 `mouse`。
 
 mod draft;
 mod mouse;
 
 use super::geometry::SelRect;
 
-/// 「拖了下」的判据（像素）：对象内部按下后位移超过它就转成绘制（ADR 0023 §3）。
+/// 「拖了下」的判据（像素）：对象内部按下后位移超过它就转成绘制。
 /// 与 `pick::is_degenerate` 的 2px 呼应——小于它的草稿本来就会被丢弃。
 pub(super) const CLICK_SLOP: i32 = 2;
 
-/// 相对按下点是否已拖出 `CLICK_SLOP`（等于阈值仍算「没拖」，与 ADR 0023 §3 一致）。
-/// 对象内部按下（转绘制）与窗口吸附的候选待定（退回自由框选，CAP-6 / ADR 0037）共用同一判据。
+/// 相对按下点是否已拖出 `CLICK_SLOP`（等于阈值仍算「没拖」，与一致）。
+/// 对象内部按下（转绘制）与窗口吸附的候选待定（退回自由框选）共用同一判据。
 pub(super) fn beyond_slop(from: (i32, i32), to: (i32, i32)) -> bool {
     (to.0 - from.0).abs() > CLICK_SLOP || (to.1 - from.1).abs() > CLICK_SLOP
 }
@@ -40,7 +40,7 @@ pub(super) struct Drag {
     py: i32,
 }
 
-/// 「按下但还没决定干什么」：对象内部的按下先落到这里（ADR 0023 §3）。
+/// 「按下但还没决定干什么」：对象内部的按下先落到这里。
 /// 拖出 `CLICK_SLOP` 才转成绘制；直接松手则只选中 `index`。空白处的按下不走这里（那里立即绘制）。
 #[derive(Clone, Copy)]
 pub(super) struct PendingClick {
@@ -51,8 +51,8 @@ pub(super) struct PendingClick {
 }
 
 impl super::Overlay {
-    /// 方向键微调（EDT-7 / CAP-2）：有选中对象 → 移动该对象（限制在选区内）；
-    /// 否则 → 移动选区框（标注跟随，ADR 0036；导出以选区为准）。
+    /// 方向键微调：有选中对象 → 移动该对象（限制在选区内）；
+    /// 否则 → 移动选区框（标注跟随，；导出以选区为准）。
     /// 每次按键 = 一步撤销。
     pub(super) fn nudge(&mut self, dx: i32, dy: i32) {
         // 拖拽 / 绘制 / 单击待定中忽略：这些流程每帧从按下时的几何重算，微调会被覆盖
@@ -68,15 +68,15 @@ impl super::Overlay {
             self.nudge_object(dx, dy);
             return;
         }
-        // 贴图编辑模式（ADR 0028）：选区锁定，方向键不得移动选区（否则写回会按偏移矩形裁剪）
+        // 贴图编辑模式：选区锁定，方向键不得移动选区（否则写回会按偏移矩形裁剪）
         if self.locked_selection {
             return;
         }
         self.nudge_selection(dx, dy);
     }
 
-    /// 微调选区框位置（CAP-2）：限制在虚拟屏幕内，工具栏随之重排。
-    /// ADR 0036：标注随选区一起平移（与鼠标拖动平移同一条语义）。
+    /// 微调选区框位置：限制在虚拟屏幕内，工具栏随之重排。
+    /// 标注随选区一起平移（与鼠标拖动平移同一条语义）。
     fn nudge_selection(&mut self, dx: i32, dy: i32) {
         let Some(sel) = self.selection else {
             return;
@@ -87,8 +87,12 @@ impl super::Overlay {
         if x == sel.x && y == sel.y {
             return;
         }
-        // 先平移标注再挪框：用实际生效的位移（夹回屏幕后可能小于 dx/dy）
-        self.doc.translate(x - sel.x, y - sel.y);
+        // 先平移标注与不规则掩码再挪框：用实际生效的位移（夹回屏幕后可能小于 dx/dy）
+        let (adx, ady) = (x - sel.x, y - sel.y);
+        self.doc.translate(adx, ady);
+        if let Some(mask) = self.irregular_mask.as_mut() {
+            mask.translate(adx, ady);
+        }
         self.set_selection(Some(SelRect {
             x,
             y,
@@ -102,7 +106,7 @@ impl super::Overlay {
 mod tests {
     use super::{CLICK_SLOP, beyond_slop};
 
-    /// 阈值边界（ADR 0023 §3 / CAP-6）：恰好等于 `CLICK_SLOP` 仍算「没拖」，
+    /// 阈值边界：恰好等于 `CLICK_SLOP` 仍算「没拖」，
     /// 多一像素才转为拖动。两个判定点（转绘制 / 退回自由框选）都靠它，边界写反会把单击吞掉。
     #[test]
     fn slop_boundary() {

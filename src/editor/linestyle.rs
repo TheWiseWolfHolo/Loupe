@@ -1,12 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 标注线型（EDT-18，issue #168）：实线 / 虚线 / 点划线。
+//! 标注线型：实线 / 虚线 / 点划线。
 //! 线型是**对象样式**（存在 `Style` 上，与颜色 / 线宽同一套语义：改当前样式会同时作用于选中对象），
 //! 也是跨截图记忆的「当前样式」；记忆走静态槽（`line_store` / `line_take`，同 `palette` 的模式）。
-//! 段长按线宽缩放（ADR 0042）：相邻线宽的观感比例恒定，导出到任意分辨率都不走样。
+//! 段长按线宽缩放：相邻线宽的观感比例恒定，导出到任意分辨率都不走样。
 
 use serde::{Deserialize, Serialize};
 
-/// 线型（EDT-18）：只对有**描边**的对象有意义——填充矩形 / 椭圆、高亮、模糊、聚光、文本都没有描边。
+/// 直线工具的几何子形态：直线 / 波浪线 / 折线。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineShape {
+    /// 普通直线段（默认）。
+    #[default]
+    Straight,
+    /// 正弦波浪线。
+    Wavy,
+    /// 连续多顶点折线（支持 Tab 切换末端箭头）。
+    Polyline,
+}
+
+impl LineShape {
+    /// 第二行子切换器顺序。
+    pub const ALL: [LineShape; 3] = [LineShape::Straight, LineShape::Wavy, LineShape::Polyline];
+
+    /// 顺序切换下一形态。
+    pub fn next(self) -> Self {
+        match self {
+            LineShape::Straight => LineShape::Wavy,
+            LineShape::Wavy => LineShape::Polyline,
+            LineShape::Polyline => LineShape::Straight,
+        }
+    }
+
+    /// 悬浮提示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            LineShape::Straight => "直线",
+            LineShape::Wavy => "波浪线",
+            LineShape::Polyline => "折线",
+        }
+    }
+}
+
+/// 线型：只对有**描边**的对象有意义，填充矩形 / 椭圆、文本、高亮、模糊、聚光都没有描边。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineStyle {
@@ -61,7 +96,7 @@ pub fn line_take() -> Option<LineStyle> {
 mod tests {
     use super::*;
 
-    /// 段长随线宽缩放：同一种线型在不同线宽下保持相同比例（ADR 0042）。
+    /// 段长随线宽缩放：同一种线型在不同线宽下保持相同比例。
     #[test]
     fn dash_scales_with_width() {
         assert_eq!(LineStyle::Solid.dash_array(4.0), None, "实线不设 dash");

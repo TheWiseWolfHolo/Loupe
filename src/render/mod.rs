@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 矢量渲染（PRD 6.3.2/6.3.3）：把标注对象绘制到 tiny-skia 像素图上。
+//! 矢量渲染：把标注对象绘制到 tiny-skia 像素图上。
 //! 只负责「对象 → 像素」，不含上屏与脏区逻辑（见 `crate::overlay`）。
 
-use crate::editor::{
-    Bounds, Kind, Object, Point, Style, arrow_head_len, end_tangent, flatten, head_entry_t, polyline_len, split_left,
-    t_at_arc_from_end,
-};
+use crate::editor::{Bounds, Kind, Object, Point, Style};
 use tiny_skia::{FillRule, LineCap, LineJoin, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
 
+mod arrow;
+use arrow::draw_arrow;
 mod badge;
-pub use badge::number_radius;
-pub(crate) use badge::{badge_preview, contrast_ink};
+pub(crate) use badge::{badge_preview, badge_style_preview, contrast_ink};
+pub use badge::{number_radius, number_radius_formatted};
 
 mod bake;
 pub use bake::bake_objects;
-mod blur;
+pub mod beautify;
+pub(crate) mod blur;
 pub mod fonts;
+pub mod glass;
 mod gradient_stroke;
 pub mod icon;
+pub mod inpaint;
+mod loupe;
 pub(crate) mod mask;
 mod paint;
 pub(crate) use paint::{box_span, paint_of, solid_paint};
@@ -25,23 +28,263 @@ mod region;
 mod stroke;
 pub mod text;
 mod text_bitmap;
+pub mod text_role;
+pub mod watermark;
 
 /// 像素区域（x0, y0, x1, y1 半开区间，物理像素）。
 pub type Clip = (i32, i32, i32, i32);
 
 /// 绘制对象列表；`draft` 是正在拖拽的临时对象，绘制在最上层。
 /// `skip` 为需隐藏的对象索引（二次编辑中的文本对象由输入框呈现）。
-/// 只有与 `clip` 相交的对象会被绘制，调用方需保证 `clip` 已包含它们的包围盒（否则会污染区域外的像素）。
+/// 水印对象始终在第二遍绘制于所有模糊/马赛克/图形之上（不受打码影响）。
 pub fn draw_objects(pixmap: &mut Pixmap, objects: &[Object], draft: Option<&Object>, skip: Option<usize>, clip: Clip) {
+    draw_objects_in_selection(pixmap, objects, draft, skip, clip, None);
+}
+
+/// 带选区边界的对象绘制：第二遍水印以 `selection`（缺省回退 `clip`）为排版边界并裁到脏区 `clip`。
+pub fn draw_objects_in_selection(
+    pixmap: &mut Pixmap,
+    objects: &[Object],
+    draft: Option<&Object>,
+    skip: Option<usize>,
+    clip: Clip,
+    selection: Option<Clip>,
+) {
+    // 第一遍：普通标注对象（含模糊 / 马赛克 / 智能擦除 / 形状 / 文本）
     for (i, obj) in objects.iter().enumerate() {
-        if Some(i) != skip && intersects(&obj.bounds(), clip) {
+        if Some(i) != skip && !matches!(obj.kind, Kind::Watermark { .. }) && intersects(&obj.bounds(), clip) {
             draw_object(pixmap, obj);
         }
     }
     if let Some(draft) = draft
+        && !matches!(draft.kind, Kind::Watermark { .. })
         && intersects(&draft.bounds(), clip)
     {
+        let _preview = inpaint::DraftPreviewGuard::enter();
         draw_object(pixmap, draft);
+    }
+    // 第二遍：顶层水印（始终盖在最上层，不受马赛克 / 高斯模糊 / 擦除影响）
+    let wm_rect = selection.unwrap_or(clip);
+    for (i, obj) in objects.iter().enumerate() {
+        if Some(i) != skip && matches!(obj.kind, Kind::Watermark { .. }) {
+            draw_watermark_object(pixmap, obj, wm_rect, clip);
+        }
+    }
+    if let Some(draft) = draft
+        && matches!(draft.kind, Kind::Watermark { .. })
+    {
+        draw_watermark_object(pixmap, draft, wm_rect, clip);
+    }
+}
+
+/// 带坐标系平移变换的对象绘制（供 1:1 可滚动长图视口缓冲渲染使用）：
+/// - `doc_clip` 位于文档坐标系，仅渲染与当前可见视口相交的对象；
+/// - `transform` 将文档坐标平移到视口缓冲 `(0..view_w, 0..view_h)`；
+/// - 顶层水印以 `wm_target_rect`（完整原图在视口缓冲中的投影矩形）排版并裁切到 `wm_dirty_clip`。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_objects_transformed(
+    pixmap: &mut Pixmap,
+    objects: &[Object],
+    draft: Option<&Object>,
+    skip: Option<usize>,
+    doc_clip: Clip,
+    wm_target_rect: Clip,
+    wm_dirty_clip: Clip,
+    transform: Transform,
+) {
+    for (i, obj) in objects.iter().enumerate() {
+        if Some(i) != skip && !matches!(obj.kind, Kind::Watermark { .. }) && intersects(&obj.bounds(), doc_clip) {
+            draw_object_with(pixmap, obj, transform);
+        }
+    }
+    if let Some(draft) = draft
+        && !matches!(draft.kind, Kind::Watermark { .. })
+        && intersects(&draft.bounds(), doc_clip)
+    {
+        let _preview = inpaint::DraftPreviewGuard::enter();
+        draw_object_with(pixmap, draft, transform);
+    }
+    for (i, obj) in objects.iter().enumerate() {
+        if Some(i) != skip && matches!(obj.kind, Kind::Watermark { .. }) {
+            draw_watermark_object(pixmap, obj, wm_target_rect, wm_dirty_clip);
+        }
+    }
+    if let Some(draft) = draft
+        && matches!(draft.kind, Kind::Watermark { .. })
+    {
+        draw_watermark_object(pixmap, draft, wm_target_rect, wm_dirty_clip);
+    }
+}
+
+/// 顶层水印离屏缓存键（避免拖拽其它标注时每帧重复栅格化全选区平铺水印）。
+#[derive(Clone, PartialEq, Eq)]
+struct WatermarkCacheKey {
+    w: u32,
+    h: u32,
+    text: String,
+    tiled: bool,
+    anchor: watermark::WatermarkAnchor,
+    opacity_bits: u32,
+    font_size_bits: u32,
+    outlined: bool,
+    color: [u8; 4],
+}
+
+static WATERMARK_CACHE: std::sync::Mutex<Vec<(WatermarkCacheKey, std::sync::Arc<Pixmap>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 清空进程级水印离屏缓存（覆盖层关闭时调用，避免 4K/长图水印长期滞留几十 MB 内存）。
+pub(crate) fn clear_watermark_cache() {
+    if let Ok(mut cache) = WATERMARK_CACHE.lock() {
+        cache.clear();
+        cache.shrink_to_fit();
+    }
+}
+
+/// 将 `Kind::Watermark` 渲染到 `pixmap` 的 `target_rect` 中，并严格裁剪到脏区 `dirty_clip`。
+pub(super) fn draw_watermark_object(pixmap: &mut Pixmap, obj: &Object, target_rect: Clip, dirty_clip: Clip) {
+    let Kind::Watermark {
+        text,
+        tiled,
+        anchor,
+        opacity,
+        font_size,
+        outlined,
+    } = &obj.kind
+    else {
+        return;
+    };
+    let (tw, th) = (target_rect.2 - target_rect.0, target_rect.3 - target_rect.1);
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    // 与脏区求交，不相交时零工作量
+    let ix0 = target_rect.0.max(dirty_clip.0).max(0);
+    let iy0 = target_rect.1.max(dirty_clip.1).max(0);
+    let ix1 = target_rect.2.min(dirty_clip.2).min(pixmap.width() as i32);
+    let iy1 = target_rect.3.min(dirty_clip.3).min(pixmap.height() as i32);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
+    }
+
+    let expanded = watermark::expand_watermark_text(text);
+    if expanded.trim().is_empty() {
+        return;
+    }
+    let eff_opacity = (*opacity * obj.style.opacity).clamp(0.0, 1.0);
+    if eff_opacity <= 0.001 {
+        return;
+    }
+    let color = obj.style.color;
+    let key = WatermarkCacheKey {
+        w: tw as u32,
+        h: th as u32,
+        text: expanded.clone(),
+        tiled: *tiled,
+        anchor: *anchor,
+        opacity_bits: eff_opacity.to_bits(),
+        font_size_bits: font_size.to_bits(),
+        outlined: *outlined,
+        color,
+    };
+
+    let cached = {
+        let guard = match WATERMARK_CACHE.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.iter().find(|(k, _)| *k == key).map(|(_, pm)| pm.clone())
+    };
+    let layer = match cached {
+        Some(pm) => pm,
+        None => {
+            let Some(mut pm) = Pixmap::new(tw as u32, th as u32) else {
+                return;
+            };
+            let layout = if *tiled {
+                watermark::WatermarkLayout::Tiled {
+                    angle_deg: -30.0,
+                    gap_x: 72.0,
+                    gap_y: 56.0,
+                }
+            } else {
+                watermark::WatermarkLayout::Anchor(*anchor)
+            };
+            let full = (0, 0, tw, th);
+            if *outlined && let Some(mut outline_pm) = Pixmap::new(tw as u32, th as u32) {
+                let lum = (0.2126 * color[0] as f32 + 0.7152 * color[1] as f32 + 0.0722 * color[2] as f32) / 255.0;
+                let outline_color = if lum > 0.62 {
+                    [20, 20, 19, 255]
+                } else {
+                    [250, 249, 245, 255]
+                };
+                let outline_spec = watermark::WatermarkSpec {
+                    text: expanded.clone(),
+                    layout,
+                    color: outline_color,
+                    opacity: (eff_opacity * 0.55).clamp(0.05, 0.9),
+                    font_size: *font_size,
+                    margin: 16.0,
+                };
+                watermark::render_watermark(&mut outline_pm, full, &outline_spec);
+                let paint = tiny_skia::PixmapPaint {
+                    opacity: 1.0,
+                    blend_mode: tiny_skia::BlendMode::SourceOver,
+                    quality: tiny_skia::FilterQuality::Nearest,
+                };
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    pm.draw_pixmap(dx, dy, outline_pm.as_ref(), &paint, Transform::identity(), None);
+                }
+            }
+            let fg_spec = watermark::WatermarkSpec {
+                text: expanded,
+                layout,
+                color,
+                opacity: eff_opacity,
+                font_size: *font_size,
+                margin: 16.0,
+            };
+            watermark::render_watermark(&mut pm, full, &fg_spec);
+            let arc = std::sync::Arc::new(pm);
+            if let Ok(mut guard) = WATERMARK_CACHE.lock() {
+                if guard.len() >= 2 {
+                    guard.remove(0);
+                }
+                guard.push((key, arc.clone()));
+            }
+            arc
+        }
+    };
+
+    // 仅把 (ix0..ix1, iy0..iy1) 脏区内的预乘水印像素合成到目标画布（避免全图遮罩分配）
+    let dst_w = pixmap.width() as usize;
+    let src_w = layer.width() as usize;
+    let src_data = layer.data();
+    let dst_data = pixmap.data_mut();
+    for gy in iy0..iy1 {
+        let sy = (gy - target_rect.1) as usize;
+        let dst_row = (gy as usize * dst_w + ix0 as usize) * 4;
+        let src_row = (sy * src_w + (ix0 - target_rect.0) as usize) * 4;
+        let count = (ix1 - ix0) as usize;
+        for col in 0..count {
+            let soff = src_row + col * 4;
+            let sa = src_data[soff + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let doff = dst_row + col * 4;
+            if sa == 255 {
+                dst_data[doff..doff + 4].copy_from_slice(&src_data[soff..soff + 4]);
+            } else {
+                let inv = 255 - sa;
+                for c in 0..3 {
+                    let s = src_data[soff + c] as u32;
+                    let d = dst_data[doff + c] as u32;
+                    dst_data[doff + c] = (s + (d * inv + 127) / 255).min(255) as u8;
+                }
+                dst_data[doff + 3] = (sa + (dst_data[doff + 3] as u32 * inv + 127) / 255).min(255) as u8;
+            }
+        }
     }
 }
 
@@ -54,7 +297,7 @@ pub fn draw_object(pixmap: &mut Pixmap, obj: &Object) {
 pub fn draw_object_with(pixmap: &mut Pixmap, obj: &Object, transform: Transform) {
     match &obj.kind {
         Kind::Rect { a, b, radius, filled } => draw_rect(pixmap, *a, *b, *radius, *filled, &obj.style, transform),
-        Kind::Arrow { from, c1, c2, to } => draw_arrow(pixmap, *from, *c1, *c2, *to, &obj.style, transform),
+        Kind::Arrow { from, c1, c2, to } => arrow::draw_arrow(pixmap, *from, *c1, *c2, *to, &obj.style, transform),
         Kind::Text {
             pos,
             text,
@@ -62,32 +305,70 @@ pub fn draw_object_with(pixmap: &mut Pixmap, obj: &Object, transform: Transform)
             font_family,
             bold,
             italic,
-            ..
-        } => text::draw(
+            card_bg,
+            outlined,
+            size,
+        } => text::draw_styled_text(
             pixmap,
             *pos,
             text,
             &text::FontSpec::from_parts(font_family, *font_size, *bold, *italic),
-            obj.style.color,
+            *size,
+            obj.style.effective_color(),
+            *card_bg,
+            *outlined,
             transform,
         ),
         Kind::Highlight { a, b, corner } => region::draw_highlight(pixmap, *a, *b, *corner, &obj.style, transform),
-        Kind::Blur { a, b, radius, corner } => region::draw_blur(pixmap, *a, *b, *radius, *corner, transform),
+        Kind::HighlightBrush { pts, width } => {
+            region::draw_highlight_brush(pixmap, pts.as_slice(), *width, &obj.style, transform)
+        }
+        Kind::Blur {
+            a,
+            b,
+            radius,
+            corner,
+            mode,
+        } => region::draw_blur(pixmap, *a, *b, *radius, *corner, *mode, &obj.style, transform),
         // 聚光高亮：不在底图上涂色，效果由「选区暗化 + 区域恢复原图亮度」的渲染管线提供
         // （屏幕显示见 overlay::selection::repaint，导出见 bake_objects）
         Kind::Glow { .. } => {}
-        // EDT-12 序号标记：徽标圆 + 引线箭头 + 反白数字
+        // 序号标记：徽标 + 引线箭头 + 反白数字/符号
         Kind::Number { .. } => badge::draw_number(pixmap, obj, transform),
-        // EDT-13 直线：无箭头纯线段（圆端帽）
-        Kind::Line { from, to } => stroke::draw_line(pixmap, *from, *to, &obj.style, transform),
-        // EDT-14 椭圆：描边 + 可选填充（与矩形同套路）
+        // 直线 / 波浪线
+        Kind::Line { from, to, wavy } => stroke::draw_line(pixmap, *from, *to, *wavy, &obj.style, transform),
+        // 连续多顶点折线（可选末端箭头）
+        Kind::Polyline { pts, arrow } => stroke::draw_polyline(pixmap, pts.as_slice(), *arrow, &obj.style, transform),
+        // 椭圆：描边 + 可选填充（与矩形同套路）
         Kind::Ellipse { a, b, filled } => stroke::draw_ellipse(pixmap, *a, *b, *filled, &obj.style, transform),
-        // EDT-15 手绘：中点细分 + 二次贝塞尔平滑描边
+        // 手绘：中点细分 + 二次贝塞尔平滑描边
         Kind::Freehand { pts } => stroke::draw_freehand(pixmap, pts.as_slice(), &obj.style, transform),
+        // 自由画笔马赛克 / 高斯模糊 / 纯色 / 智能擦除
+        Kind::BlurBrush {
+            pts,
+            brush_size,
+            radius,
+            mode,
+        } => region::draw_blur_brush(
+            pixmap,
+            pts.as_slice(),
+            *brush_size,
+            *radius,
+            *mode,
+            &obj.style,
+            transform,
+        ),
+        // 标注放大镜镜头
+        Kind::Loupe { center, radius, zoom } => {
+            loupe::draw_loupe(pixmap, *center, *radius, *zoom, &obj.style, transform)
+        }
+        // 水印：直接调用单对象绘制时覆盖整张画布
+        Kind::Watermark { .. } => {
+            let full = (0, 0, pixmap.width() as i32, pixmap.height() as i32);
+            draw_watermark_object(pixmap, obj, full, full);
+        }
     }
 }
-
-/// 导出烘焙见 `bake` 子模块（bake_objects）。
 
 /// 对象包围盒是否与像素区域相交。
 pub fn intersects(b: &Bounds, clip: Clip) -> bool {
@@ -104,9 +385,9 @@ pub fn bounds_to_clip(b: &Bounds) -> Clip {
     )
 }
 
-/// 荧光笔透明度（HIGHLIGHT_ALPHA）与高亮/模糊绘制见 `region`（EDT-5/EDT-6）。
-/// 描边参数（EDT-18）：线型按 `style.line` 换成 tiny-skia 的 dash 数组；
-/// 虚线一律用平头端点（圆头会把每段包成胶囊、间隙视觉上缩一半，ADR 0042）。
+/// 荧光笔透明度（HIGHLIGHT_ALPHA）与高亮/模糊绘制见 `region`。
+/// 描边参数：线型按 `style.line` 换成 tiny-skia 的 dash 数组；
+/// 虚线一律用平头端点（圆头会把每段包成胶囊、间隙视觉上缩一半）。
 pub(super) fn stroke_of(style: &Style, cap: LineCap, join: LineJoin) -> Stroke {
     let dash = style.line.dash_array(style.width).and_then(|a| StrokeDash::new(a, 0.0));
     Stroke {
@@ -118,7 +399,7 @@ pub(super) fn stroke_of(style: &Style, cap: LineCap, join: LineJoin) -> Stroke {
     }
 }
 
-/// EDT-1 矩形：描边 + 可选填充、圆角、透明度（由颜色 alpha 控制）。
+/// 矩形：描边 + 可选填充、圆角、透明度（由颜色 alpha 控制）。
 fn draw_rect(pixmap: &mut Pixmap, a: Point, b: Point, radius: f32, filled: bool, style: &Style, tr: Transform) {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (x1, y1) = (a.x.max(b.x), a.y.max(b.y));
@@ -136,7 +417,7 @@ fn draw_rect(pixmap: &mut Pixmap, a: Point, b: Point, radius: f32, filled: bool,
         pixmap.fill_path(&path, &paint, FillRule::Winding, tr, None);
         return;
     }
-    // 渐变描边沿**周长弧长**走色（否则水平渐变下矩形的上边与下边同色，ADR 0043）
+    // 渐变描边沿**周长弧长**走色（否则水平渐变下矩形的上边与下边同色）
     if style.is_gradient() {
         // 直角矩形 + 实线：4 条边各一次渐变，比沿周长切段快一个数量级。
         // 虚线 / 点划线必须走分段：`stroke_rect_edges` 用 Square 端帽填角，会把虚线间隔补成实线。
@@ -173,73 +454,10 @@ fn rounded_rect_path(x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> Option<
     pb.finish()
 }
 
-/// EDT-2/EDT-3 箭头：线身沿三次贝塞尔曲线，头部沿终点切线方向；
-/// 线身在头部底边处按弧长截断，避免粗线从箭尖穿出（EDT-3a）。
-fn draw_arrow(pixmap: &mut Pixmap, from: Point, c1: Point, c2: Point, to: Point, style: &Style, tr: Transform) {
-    let pts = flatten(from, c1, c2, to);
-    let total = polyline_len(&pts);
-    if total < 0.5 {
-        return;
-    }
-    let (ux, uy) = unit_dir(c1, c2, to, &pts);
-    let head = arrow_head_len(style.width).min(total);
-    let half = head * 0.45;
-    let base = Point::new(to.x - ux * head, to.y - uy * head);
-    let paint = paint_of(style, from, to);
-
-    // 线身：截断在头部三角的边界（底边或侧边）上，避免弯曲时与头部脱开或穿出三角侧面（EDT-3a）；
-    // 末端沿曲线在截断点的切线方向再深入「线宽一半 + 1px」，保证粗线也能完全没入三角，
-    // 不留下接缝（细线时代的固定 0.5px 深入对粗线不足）。
-    let t0 =
-        head_entry_t(from, c1, c2, to, base, (ux, uy), head, half).unwrap_or_else(|| t_at_arc_from_end(&pts, head));
-    let seg = split_left(from, c1, c2, to, t0);
-    let (tx, ty) = {
-        // 截断点处曲线的切线方向（切线与箭头方向不一致时，沿切线深入才不会滑出三角）
-        let (dx, dy) = (seg[3].x - seg[2].x, seg[3].y - seg[2].y);
-        let len = (dx * dx + dy * dy).sqrt();
-        if len > 1e-6 { (dx / len, dy / len) } else { (ux, uy) }
-    };
-    let deep = (style.width * 0.5 + 1.0).max(1.0);
-    let line_end = Point::new(seg[3].x + tx * deep, seg[3].y + ty * deep);
-    let mut line = PathBuilder::new();
-    line.move_to(from.x, from.y);
-    line.cubic_to(seg[1].x, seg[1].y, seg[2].x, seg[2].y, line_end.x, line_end.y);
-    if let Some(path) = line.finish() {
-        let stroke = stroke_of(style, LineCap::Butt, LineJoin::Miter);
-        pixmap.stroke_path(&path, &paint, &stroke, tr, None);
-    }
-
-    // 箭头三角（填充），底边垂直于终点切线
-    let (px, py) = (-uy, ux);
-    let mut tri = PathBuilder::new();
-    tri.move_to(to.x, to.y);
-    tri.line_to(base.x + px * half, base.y + py * half);
-    tri.line_to(base.x - px * half, base.y - py * half);
-    tri.close();
-    if let Some(path) = tri.finish() {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, tr, None);
-    }
-}
-
-/// 终点切线方向的单位向量（EDT-3：P3−P2，退化时回退 P3−P1 或折线末段）。
-fn unit_dir(c1: Point, c2: Point, to: Point, pts: &[Point]) -> (f32, f32) {
-    let t = end_tangent(c1, c2, to);
-    if let Some(u) = normalize(t.x, t.y) {
-        return u;
-    }
-    let prev = pts[pts.len() - 2];
-    normalize(to.x - prev.x, to.y - prev.y).unwrap_or((1.0, 0.0))
-}
-
-fn normalize(x: f32, y: f32) -> Option<(f32, f32)> {
-    let len = (x * x + y * y).sqrt();
-    if len < 1e-6 { None } else { Some((x / len, y / len)) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{Kind, Style};
+    use crate::editor::{Kind, Style, arrow_head_len, end_tangent};
     use tiny_skia::Paint;
 
     fn new_pixmap(w: u32, h: u32) -> Pixmap {
@@ -262,28 +480,28 @@ mod tests {
         runs
     }
 
-    /// EDT-18：虚线真的切开了——同一条 8px 粗直线，实线连续一段、虚线 / 点划线分成多段。
+    /// 虚线真的切开了——同一条 8px 粗直线，实线连续一段、虚线 / 点划线分成多段。
     #[test]
     fn dashed_stroke_has_gaps() {
         let style = Style::new([255, 0, 0, 255], 8.0);
         let (a, b) = (Point::new(10.0, 20.0), Point::new(190.0, 20.0));
         let mut solid = new_pixmap(200, 40);
-        stroke::draw_line(&mut solid, a, b, &style, Transform::identity());
+        stroke::draw_line(&mut solid, a, b, false, &style, Transform::identity());
         assert_eq!(ink_runs(&solid, 20), 1, "实线应是一整段");
 
         let mut dashed = new_pixmap(200, 40);
         let style = style.with_line(crate::editor::LineStyle::Dashed);
-        stroke::draw_line(&mut dashed, a, b, &style, Transform::identity());
+        stroke::draw_line(&mut dashed, a, b, false, &style, Transform::identity());
         let runs = ink_runs(&dashed, 20);
         assert!(runs >= 4, "虚线应分成多段，实际 {runs} 段");
 
         let mut dot = new_pixmap(200, 40);
         let style = style.with_line(crate::editor::LineStyle::DashDot);
-        stroke::draw_line(&mut dot, a, b, &style, Transform::identity());
+        stroke::draw_line(&mut dot, a, b, false, &style, Transform::identity());
         assert!(ink_runs(&dot, 20) >= 3, "点划线同样应有空隙");
     }
 
-    /// EDT-19：渐变填充真的从起色走到止色（起 / 中 / 止三点互不相同，中间提亮）。
+    /// 渐变填充真的从起色走到止色（起 / 中 / 止三点互不相同，中间提亮）。
     #[test]
     fn gradient_fill_runs_between_stops() {
         let g = crate::editor::Gradient::seed([229, 57, 53, 255]);
@@ -311,7 +529,7 @@ mod tests {
         assert_ne!(b, c, "1/2 与 3/4 应不同：{b:?} vs {c:?}");
     }
 
-    /// EDT-19：方向取长边——宽矩形是水平渐变（同一列上下同色、左右不同色）。
+    /// 方向取长边——宽矩形是水平渐变（同一列上下同色、左右不同色）。
     #[test]
     fn gradient_direction_follows_long_edge() {
         let g = crate::editor::Gradient::seed([229, 57, 53, 255]);
@@ -334,7 +552,7 @@ mod tests {
         assert_eq!(top, bottom, "水平渐变上下应同色");
     }
 
-    /// EDT-19：未填充矩形只画描边，描边也照样跟渐变（上边框两端颜色不同）。
+    /// 未填充矩形只画描边，描边也照样跟渐变（上边框两端颜色不同）。
     #[test]
     fn gradient_stroke_varies_along_edge() {
         let g = crate::editor::Gradient::seed([30, 136, 229, 255]);
@@ -356,7 +574,7 @@ mod tests {
         assert_ne!(left, right, "描边也应跟着渐变变化");
     }
 
-    /// EDT-19：渐变 + 虚线可以共存（两个独立维度），描边不 panic 且有墨。
+    /// 渐变 + 虚线可以共存（两个独立维度），描边不 panic 且有墨。
     #[test]
     fn gradient_and_dashed_can_combine() {
         let g = crate::editor::Gradient::seed([229, 57, 53, 255]);
@@ -455,7 +673,7 @@ mod tests {
                 radius: 0.0,
                 filled: true,
             },
-            style: Style::new([0, 200, 0, 60], 2.0), // 半透明填充（EDT-1 透明度）
+            style: Style::new([0, 200, 0, 60], 2.0), // 半透明填充（透明度）
         };
         draw_object(&mut p, &obj);
 
@@ -581,7 +799,7 @@ mod tests {
                 for o in -span..=span {
                     let px = (cx + perp.0 * o as f32).round() as i32;
                     let py = (cy + perp.1 * o as f32).round() as i32;
-                    if px >= 0 && px < 300 && py >= 0 && py < 300 && alpha_at(&p, px as u32, py as u32) > 0 {
+                    if (0..300).contains(&px) && (0..300).contains(&py) && alpha_at(&p, px as u32, py as u32) > 0 {
                         covered += 1;
                     }
                 }
@@ -595,7 +813,7 @@ mod tests {
         }
     }
 
-    /// EDT-13/14/15：直线、椭圆（描边 / 填充）、手绘的像素覆盖。
+    /// 直线、椭圆（描边 / 填充）、手绘的像素覆盖。
     #[test]
     fn new_tools_paint_expected_pixels() {
         // 直线：线身中间有像素，线上方无像素
@@ -604,6 +822,7 @@ mod tests {
             kind: Kind::Line {
                 from: Point::new(10.0, 30.0),
                 to: Point::new(180.0, 30.0),
+                wavy: false,
             },
             style: Style::new([255, 0, 0, 255], 4.0),
         };
@@ -658,7 +877,7 @@ mod tests {
         assert_eq!(alpha_at(&f, 100, 100), 0, "手绘下方应保持透明");
     }
 
-    /// EDT-13/14/15：烘焙导出时坐标正确平移。
+    /// 烘焙导出时坐标正确平移。
     #[test]
     fn new_tools_bake_with_translate() {
         let mut p = new_pixmap(100, 100);
@@ -666,6 +885,7 @@ mod tests {
             kind: Kind::Line {
                 from: Point::new(20.0, 50.0),
                 to: Point::new(80.0, 50.0),
+                wavy: false,
             },
             style: Style::new([255, 0, 0, 255], 3.0),
         };
@@ -673,6 +893,75 @@ mod tests {
         bake_objects(&mut p, &[line], (10, 10));
         assert!(alpha_at(&p, 40, 40) > 100, "平移后的线身应有像素");
         assert_eq!(alpha_at(&p, 60, 10), 0, "原坐标处不应有像素");
+    }
+
+    /// 波浪线沿中心轴上下交替摆动，偏离中线上下均有墨。
+    #[test]
+    fn wavy_line_oscillates_above_and_below_axis() {
+        let mut p = new_pixmap(220, 80);
+        let wavy = Object {
+            kind: Kind::Line {
+                from: Point::new(10.0, 40.0),
+                to: Point::new(210.0, 40.0),
+                wavy: true,
+            },
+            style: Style::new([216, 74, 47, 255], 4.0),
+        };
+        draw_object(&mut p, &wavy);
+        let above = (30..190).any(|x| alpha_at(&p, x, 35) > 80);
+        let below = (30..190).any(|x| alpha_at(&p, x, 45) > 80);
+        assert!(above && below, "波浪线应在中心轴上方与下方均出现波峰波谷");
+    }
+
+    /// 顶层水印始终在第二遍绘制，即使马赛克对象排在水印之后也不会模糊或遮挡水印。
+    #[test]
+    fn watermark_renders_always_on_top_above_mosaic_and_solid_blur() {
+        let wm = Object {
+            kind: Kind::Watermark {
+                text: std::sync::Arc::from("TOP SECRET"),
+                tiled: false,
+                anchor: watermark::WatermarkAnchor::Center,
+                opacity: 0.9,
+                font_size: 24.0,
+                outlined: true,
+            },
+            style: Style::new([255, 255, 255, 255], 2.0),
+        };
+        // 刻意把整图纯色遮挡放在水印之后：若未分两遍渲染，水印会被纯黑盖死
+        let cover_after = Object {
+            kind: Kind::Blur {
+                a: Point::new(0.0, 0.0),
+                b: Point::new(240.0, 120.0),
+                radius: 16.0,
+                corner: 0.0,
+                mode: crate::editor::BlurMode::Solid,
+            },
+            style: Style::new([0, 0, 0, 255], 2.0),
+        };
+
+        let mut live = new_pixmap(240, 120);
+        live.fill(tiny_skia::Color::from_rgba8(120, 120, 120, 255));
+        draw_objects(
+            &mut live,
+            &[wm.clone(), cover_after.clone()],
+            None,
+            None,
+            (0, 0, 240, 120),
+        );
+        let bright_live = live.data().as_chunks::<4>().0.iter().filter(|px| px[0] > 180).count();
+        assert!(
+            bright_live > 40,
+            "实时预览中水印应压在纯色遮挡之上：bright={bright_live}"
+        );
+
+        let mut baked = new_pixmap(240, 120);
+        baked.fill(tiny_skia::Color::from_rgba8(120, 120, 120, 255));
+        bake_objects(&mut baked, &[wm, cover_after], (0, 0));
+        let bright_baked = baked.data().as_chunks::<4>().0.iter().filter(|px| px[0] > 180).count();
+        assert!(
+            bright_baked > 40,
+            "导出烘焙中水印应压在纯色遮挡之上：bright={bright_baked}"
+        );
     }
 
     /// 读取像素 RGBA。
@@ -755,6 +1044,7 @@ mod tests {
                 b: Point::new(30.0, 30.0),
                 radius: 2.0,
                 corner: 0.0,
+                mode: crate::editor::BlurMode::Gaussian,
             },
             style: Style::new([0, 0, 0, 255], 2.0),
         };
@@ -796,6 +1086,7 @@ mod tests {
                 b: Point::new(115.0, 115.0),
                 radius: 2.0,
                 corner: 0.0,
+                mode: crate::editor::BlurMode::Gaussian,
             },
             style: Style::new([0, 0, 0, 255], 2.0),
         };
@@ -827,7 +1118,7 @@ mod tests {
             let mut pm = new_pixmap(400, 200);
             pm.fill(tiny_skia::Color::from_rgba8(30, 30, 30, 255));
             draw_object(&mut pm, &obj);
-            let path = std::env::temp_dir().join(format!("airsnip-gradient-{name}.png"));
+            let path = std::env::temp_dir().join(format!("loupe-gradient-{name}.png"));
             std::fs::write(&path, pm.encode_png().expect("png")).expect("写入 dump");
             eprintln!("已输出 {path:?}");
         }
@@ -849,7 +1140,7 @@ mod tests {
             };
             draw_object(&mut pm, &obj);
         }
-        let path = std::env::temp_dir().join("airsnip-gradient-chain.png");
+        let path = std::env::temp_dir().join("loupe-gradient-chain.png");
         std::fs::write(&path, pm.encode_png().expect("png")).expect("写入 dump");
         eprintln!("已输出 {path:?}");
         // 手绘（按弧长重采样后仍需连续、沿笔迹走色）
@@ -869,7 +1160,7 @@ mod tests {
             style: Style::new(g.representative(), 6.0).with_gradient(g),
         };
         draw_object(&mut pm, &obj);
-        let path = std::env::temp_dir().join("airsnip-gradient-freehand.png");
+        let path = std::env::temp_dir().join("loupe-gradient-freehand.png");
         std::fs::write(&path, pm.encode_png().expect("png")).expect("写入 dump");
         eprintln!("已输出 {path:?}");
     }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 「保存」页（OUT-2 / ADR 0041）：快速保存设置的行级逻辑——预览文本、行绘制分发、
+//! 「保存」页：快速保存设置的行级逻辑——预览文本、行绘制分发、
 //! 点击分发（开关 / 目录选择 / 输入框 / 下拉 / 按钮）。
 //! 三个真下拉在 `select`，变量说明浮层在 `help`，输入框本体在 `super::textbox`。
 
@@ -13,13 +13,15 @@ use crate::render::text as dwrite;
 
 use super::Panel;
 use super::controls::{Row, RowId};
-use super::draw::draw_text;
+use super::draw::draw_spec_vcenter;
 
 mod help;
 mod select;
 
 pub(super) use help::draw_help;
-pub(super) use select::{draw_list, list_hover_at, on_list_click};
+pub(super) use select::{
+    apply_option, draw_list, list_hover_at, on_list_click, pill_rect, select_index, select_options, select_value,
+};
 // 只给 `render_tests` 算下拉列表矩形用（绘制 / 命中共用同一份几何）
 #[cfg(test)]
 pub(super) use select::list_rect;
@@ -46,7 +48,7 @@ pub(super) fn preview(panel: &Panel) -> String {
 /// 下拉 / 只读值（保存位置、预览）的绘制（输入框与按钮各有自己的模块）。
 pub(super) fn draw(pixmap: &mut Pixmap, panel: &Panel, row: &Row) {
     match row.id {
-        RowId::QuickFormat | RowId::QuickOnExist => {
+        RowId::QuickFormat | RowId::QuickOnExist | RowId::TranslateDialect => {
             let open = panel.open_select == Some(row.id);
             select::draw_select(pixmap, panel, row, select::select_value(panel, row.id), open);
         }
@@ -57,15 +59,13 @@ pub(super) fn draw(pixmap: &mut Pixmap, panel: &Panel, row: &Row) {
     }
 }
 
-/// 只读行右对齐的尾部截断文本（目录与预览共用同一套排版）。
+/// 只读行右对齐的尾部截断文本（目录与预览共用等宽排版）。
 fn draw_tail_value(pixmap: &mut Pixmap, panel: &Panel, row: &Row, text: &str) {
-    let size = 15.0 * panel.scale;
-    let spec = dwrite::FontSpec::new(size);
+    let spec = dwrite::FontSpec::mono(13.5 * panel.scale);
     let text = fit_tail(text, row.control.w as f32, &spec);
     let (w, _) = dwrite::measure(&text, &spec);
-    let x = row.control.x + row.control.w - w as i32;
-    let y = row.rect.y as f32 + (row.rect.h as f32 - size * 1.2) / 2.0;
-    draw_text(pixmap, x as f32, y, &text, size, panel.palette.text_dim);
+    let x = (row.control.x + row.control.w) as f32 - w;
+    draw_spec_vcenter(pixmap, x, row.rect.y, row.rect.h, &text, &spec, panel.palette.text_dim);
 }
 
 /// 尾部保留的截断（路径的目录头被省略、文件名保住；「预览」首先要能认出存成什么名）。
@@ -99,7 +99,7 @@ pub(super) fn on_click(panel: &mut Panel, id: RowId) -> bool {
         }
         // 文件名模板：点进去编辑（可含变量，不含扩展名）
         RowId::QuickName => super::textbox::begin(panel),
-        // 保存位置：用资源管理器选目录（ADR 0041：路径不靠手打）
+        // 保存位置：用资源管理器选目录（路径不靠手打）
         RowId::QuickDir => {
             let current = Path::new(&dir_text(panel)).to_path_buf();
             if let Some(dir) = crate::app::filedlg::pick_folder(panel.hwnd, Some(&current)) {
@@ -108,12 +108,12 @@ pub(super) fn on_click(panel: &mut Panel, id: RowId) -> bool {
             }
         }
         // 下拉：点开列表（再点一次收起），选项由 `on_list_click` 写回
-        RowId::QuickFormat | RowId::QuickOnExist => {
+        RowId::QuickFormat | RowId::QuickOnExist | RowId::TranslateDialect => {
             panel.open_select = if panel.open_select == Some(id) { None } else { Some(id) };
             panel.select_hover = None;
         }
         // 预览行：**纯展示**，点击什么也不做（弹资源管理器只走「打开文件夹」按钮；
-        // ADR 0041 修订：曾经点预览会打开目录/定位上一张，误点代价大且不是用户预期）。
+        // 修订：曾经点预览会打开目录/定位上一张，误点代价大且不是用户预期）。
         RowId::QuickPreview => return false,
         RowId::SaveOpenFolder => {
             // 目录还没被创建时 `ShellExecuteW` 静默失败，用户点了会以为按钮坏了
@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn fit_tail_keeps_file_name() {
         let spec = dwrite::FontSpec::new(15.0);
-        let long = r"C:\Users\someone\Pictures\airsnip\airsnip_2026-11-16_07-49-46.png";
+        let long = r"C:\Users\someone\Pictures\loupe\loupe_2026-11-16_07-49-46.png";
         let (w, _) = dwrite::measure(long, &spec);
         let out = fit_tail(long, w / 2.0, &spec);
         assert!(out.starts_with('…'), "{out}");

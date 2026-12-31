@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 输入法接线（EDT-4 / issue #139）：默认禁用 IME、文本输入期间恢复，并把候选框定位到自绘光标。
+//! 输入法接线：默认禁用 IME、文本输入期间恢复，并把候选框定位到自绘光标。
 //!
 //! 不禁用的话，中文输入法活动时按 `S`（长截图）/ 回车等键会被 IME 截走
 //! （转为 `VK_PROCESSKEY` 并启动拼音组合），覆盖层快捷键全部失效。
 //!
-//! 文本不是系统控件（ADR 0004），IME 拿不到光标位置，候选框只能按自己的默认逻辑摆放
+//! 文本不是系统控件，IME 拿不到光标位置，候选框只能按自己的默认逻辑摆放
 //! （实测微软拼音会飘到别处、且每次位置不一样）。所以这里用 `CANDIDATEFORM` /
 //! `COMPOSITIONFORM` 把自绘光标的位置告诉 IME。
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, HIMC, ImmAssociateContext, ImmCreateContext,
-    ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    ImmDestroyContext, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 
 use super::Overlay;
@@ -24,7 +24,12 @@ impl Overlay {
             if on {
                 // 窗口原本就没关联上下文时新建一个，否则文本工具无法输入中文
                 let ctx = if self.ime_old.0.is_null() {
-                    ImmCreateContext()
+                    let created = ImmCreateContext();
+                    if !created.0.is_null() {
+                        self.ime_old = created;
+                        self.ime_owned = true;
+                    }
+                    created
                 } else {
                     self.ime_old
                 };
@@ -33,14 +38,29 @@ impl Overlay {
                 }
             } else {
                 let old = ImmAssociateContext(self.hwnd, HIMC(std::ptr::null_mut()));
-                if !old.0.is_null() {
+                if !old.0.is_null() && old != self.ime_old {
+                    if self.ime_owned && !self.ime_old.0.is_null() {
+                        let _ = ImmDestroyContext(self.ime_old);
+                    }
                     self.ime_old = old;
+                    self.ime_owned = false;
                 }
             }
         }
     }
 
-    /// 把输入法候选框 / 组合串锚点挪到自绘光标处（issue #139）。
+    /// 释放本覆盖层自建的 IME 上下文（仅在窗口已销毁或已解除关联后调用）。
+    pub(super) fn destroy_owned_ime(&mut self) {
+        if self.ime_owned && !self.ime_old.0.is_null() {
+            unsafe {
+                let _ = ImmDestroyContext(self.ime_old);
+            }
+            self.ime_old = HIMC(std::ptr::null_mut());
+            self.ime_owned = false;
+        }
+    }
+
+    /// 把输入法候选框 / 组合串锚点挪到自绘光标处。
     ///
     /// 在组合开始（`WM_IME_STARTCOMPOSITION`，候选框要显示的时机）、组合更新与进入输入态时调用；
     /// 位置用 `CFS_CANDIDATEPOS` 一次性给定（不是 `CFS_DEFAULT`，那个等于「让 IME 自己猜」）。
@@ -49,11 +69,22 @@ impl Overlay {
     /// **坐标是客户区坐标**：覆盖层是无边框 popup（`WS_POPUP`，无标题栏/边框），客户区原点
     /// 就是窗口左上角、也就是画布原点，所以画布坐标直接可用，不需要叠加虚拟屏原点。
     /// 曾经按「屏幕坐标」传（画布 + `capture.origin_*`），普通截图下恰好等价 —— 覆盖层铺满虚拟屏、
-    /// 原点 (0,0) —— 但贴图编辑（ADR 0028）的小窗口坐在 (814,463) 这种位置，候选框就整体偏出
-    /// 一个窗口原点的量（issue #139 后续反馈）。实测微软拼音按客户区坐标才跟随。
+    /// 原点 (0,0) —— 但贴图编辑的小窗口坐在 (814,463) 这种位置，候选框就整体偏出
+    /// 一个窗口原点的量（反馈）。实测微软拼音按客户区坐标才跟随。
     pub(super) fn sync_ime_window_pos(&self) {
         let Some(edit) = self.text_edit.as_ref() else { return };
-        let (x, y) = caret_client_pos(edit);
+        let (raw_x, raw_y) = caret_client_pos(edit);
+        let (sx, sy) = self.edit_scroll_offset();
+        let (x, y) = if let Some(sel) = self.selection
+            && self.edit_scroll.is_some()
+        {
+            (
+                (raw_x - sx).clamp(sel.x, (sel.x + sel.w).max(sel.x)),
+                (raw_y - sy).clamp(sel.y, (sel.y + sel.h).max(sel.y)),
+            )
+        } else {
+            (raw_x - sx, raw_y - sy)
+        };
         unsafe {
             let ctx = ImmGetContext(self.hwnd);
             if ctx.0.is_null() {
@@ -74,9 +105,9 @@ impl Overlay {
             let cand_ok = ImmSetCandidateWindow(ctx, &candidate).as_bool();
             let comp_ok = ImmSetCompositionWindow(ctx, &composition).as_bool();
             let _ = ImmReleaseContext(self.hwnd, ctx);
-            if std::env::var_os("AIRSNIP_DEBUG").is_some() {
+            if std::env::var_os("LOUPE_DEBUG").is_some() {
                 // 输入法「不跟随」的回报全靠这行定位：坐标是客户区，需与现实光标对比
-                eprintln!("[airsnip] IME 锚点=({x},{y}) 候选框={cand_ok} 组合串={comp_ok}");
+                eprintln!("[loupe] IME 锚点=({x},{y}) 候选框={cand_ok} 组合串={comp_ok}");
             }
         }
     }
@@ -109,7 +140,10 @@ mod tests {
             font_family: std::sync::Arc::from(crate::editor::DEFAULT_FONT_FAMILY),
             bold: false,
             italic: false,
+            card_bg: false,
+            outlined: true,
             number: false,
+            watermark: false,
         }
     }
 

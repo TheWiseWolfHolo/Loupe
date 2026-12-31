@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 命中测试（EDT-3a/EDT-7）：把对象几何转换为「点到图形距离 ≤ 容差」的判定。
+//! 命中测试：把对象几何转换为「点到图形距离 ≤ 容差」的判定。
 //! 曲线箭头复用 `curve` 的展平折线，与渲染使用同一参数，保证所见即所点。
 
 use super::{Kind, Point, curve};
@@ -14,6 +14,14 @@ impl Kind {
             }
             // 区域类（高亮/模糊/聚光）：整块区域都可命中（同填充矩形），便于选中拖动
             Kind::Highlight { a, b, .. } => hit_rect(*a, *b, true, q, tol),
+            Kind::HighlightBrush { pts, width } => {
+                let r = tol + *width * 0.5;
+                match pts.as_slice() {
+                    [] => false,
+                    [p] => (q.x - p.x).hypot(q.y - p.y) <= r,
+                    slice => curve::dist_to_polyline(slice, q) <= r,
+                }
+            }
             Kind::Blur { a, b, .. } => hit_rect(*a, *b, true, q, tol),
             Kind::Glow { a, b, .. } => hit_rect(*a, *b, true, q, tol),
             // 文本：整个文字矩形都可命中（同填充矩形），尺寸来自测量缓存
@@ -21,7 +29,7 @@ impl Kind {
                 let (a, b) = super::text::rect(*pos, *size);
                 hit_rect(a, b, true, q, tol)
             }
-            // 序号标记（EDT-12）：徽标圆内或引线线段附近都算命中
+            // 序号标记：徽标圆内或引线线段附近都算命中
             Kind::Number {
                 center, tip, radius, ..
             } => {
@@ -30,13 +38,46 @@ impl Kind {
                 dx * dx + dy * dy <= r * r
                     || curve::dist_to_polyline(&[super::number_arrow_start(*center, *tip, *radius), *tip], q) <= tol
             }
-            // EDT-13 直线：点到线段距离
-            Kind::Line { from, to } => curve::dist_to_polyline(&[*from, *to], q) <= tol,
-            // EDT-14 椭圆：外接矩形填充时内部算命中，否则只判描边（采样折线）
+            // 直线 / 波浪线：点到线段距离（波浪线放宽波幅容差）
+            Kind::Line { from, to, wavy } => {
+                let extra = if *wavy { 8.0 } else { 0.0 };
+                curve::dist_to_polyline(&[*from, *to], q) <= tol + extra
+            }
+            // 连续折线：点到折线距离
+            Kind::Polyline { pts, .. } => curve::dist_to_polyline(pts.as_slice(), q) <= tol,
+            // 椭圆：外接矩形填充时内部算命中，否则只判描边（采样折线）
             Kind::Ellipse { a, b, filled, .. } => hit_ellipse(*a, *b, *filled, q, tol),
-            // EDT-15 手绘：点到折线距离
+            // 手绘：点到折线距离
             Kind::Freehand { pts } => curve::dist_to_polyline(pts.as_slice(), q) <= tol,
+            // 自由画笔马赛克 / 模糊 / 纯色 / 智能擦除：支持单点圆斑与多点折线
+            Kind::BlurBrush { pts, brush_size, .. } => {
+                let r = tol + *brush_size * 0.5;
+                match pts.as_slice() {
+                    [] => false,
+                    [p] => (q.x - p.x).hypot(q.y - p.y) <= r,
+                    slice => curve::dist_to_polyline(slice, q) <= r,
+                }
+            }
+            // 标注放大镜：镜头圆内即命中
+            Kind::Loupe { center, radius, .. } => (q.x - center.x).hypot(q.y - center.y) <= *radius + tol,
+            // 水印铺满画布/角标，不拦截下层标注点击
+            Kind::Watermark { .. } => false,
         }
+    }
+
+    /// 命中折线单个顶点：返回距离 `q` 不超过 `tol` 的最近顶点下标。
+    pub fn hit_polyline_vertex(&self, q: Point, tol: f32) -> Option<usize> {
+        let Kind::Polyline { pts, .. } = self else {
+            return None;
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in pts.iter().enumerate() {
+            let d = (p.x - q.x).hypot(p.y - q.y);
+            if d <= tol && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 }
 
@@ -94,4 +135,34 @@ fn hit_rect(a: Point, b: Point, filled: bool, q: Point, tol: f32) -> bool {
         Point::new(x0, y0),
     ];
     curve::dist_to_polyline(&corners, q) <= tol
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn polyline_vertex_hit_picks_nearest_within_tolerance() {
+        let poly = Kind::Polyline {
+            pts: Arc::new(vec![
+                Point::new(10.0, 20.0),
+                Point::new(80.0, 20.0),
+                Point::new(80.0, 90.0),
+            ]),
+            arrow: false,
+        };
+        assert_eq!(poly.hit_polyline_vertex(Point::new(12.0, 19.0), 6.0), Some(0));
+        assert_eq!(poly.hit_polyline_vertex(Point::new(79.0, 23.0), 6.0), Some(1));
+        assert_eq!(poly.hit_polyline_vertex(Point::new(80.0, 94.0), 6.0), Some(2));
+        // 线段中点不在顶点容差内
+        assert_eq!(poly.hit_polyline_vertex(Point::new(45.0, 20.0), 6.0), None);
+        // 非折线对象返回 None
+        let line = Kind::Line {
+            from: Point::new(10.0, 20.0),
+            to: Point::new(80.0, 20.0),
+            wavy: false,
+        };
+        assert_eq!(line.hit_polyline_vertex(Point::new(10.0, 20.0), 6.0), None);
+    }
 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 快捷键行元数据表（issue #140）：布局 / 键帽显示 / 冲突检测 / 捕获写回 / 清空都由这里
+//! 快捷键行元数据表：布局 / 键帽显示 / 冲突检测 / 捕获写回 / 清空都由这里
 //! 的一张表驱动，替代原先散在 5 个文件的平行 match —— 那种写法漏改一处就会**静默出错**
 //! （例如漏了 `row_key` → 该行清除按钮永远置灰），且 `pairs` 的数组长度还要手改。
 //!
 //! 新增一个键帽行只需两处：`RowId` 加变体、本表加一项（**并填上它的 `group`**，
 //! 漏填会被 `every_key_row_belongs_to_exactly_one_group` 拦下）。
-//! **表顺序即界面顺序**：同组内相邻排列，组与组之间由子页签分隔（ADR 0041），
+//! **表顺序即界面顺序**：同组内相邻排列，组与组之间由子页签分隔，
 //! 同时也决定冲突提示先报哪一项。
 
 use crate::settings::{Config, HotkeyConfig, ToolKeys};
@@ -20,12 +20,12 @@ pub enum KeyBind {
     /// 覆盖层内按键（长截图）与工具切换键：按下即触发，只认虚拟键，修饰键恒为 0
     /// （捕获时按住的 Ctrl 不记录，比较时也不看）。
     Plain,
-    /// 覆盖层内**带修饰键**的键（保存 / 快速保存，ADR 0041）：不注册全局热键，
+    /// 覆盖层内**带修饰键**的键（保存 / 快速保存）：不注册全局热键，
     /// 但按键与修饰键一起写回、一起参与冲突比较（`Ctrl+S` 与 `Alt+S` 与无修饰的 `S` 各管一事）。
     OverlayCombo,
 }
 
-/// 快捷键页的子页签分组（ADR 0041）：20 行平铺太难扫，按「我现在想干什么」分成三组。
+/// 快捷键页的子页签分组。
 /// 组归元数据表（`KeyRowSpec::group`）唯一决定，布局 / 绘制 / 命中都从表里读。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyGroup {
@@ -35,17 +35,20 @@ pub enum KeyGroup {
     Output,
     /// 工具切换：移动 + 10 个标注工具。
     Tools,
+    /// 贴图管理、录屏、自定义截图、实时贴图与窗口置顶。
+    Global,
 }
 
 impl KeyGroup {
     /// 页签顺序即界面顺序。
-    pub const ALL: [KeyGroup; 3] = [KeyGroup::Capture, KeyGroup::Output, KeyGroup::Tools];
+    pub const ALL: [KeyGroup; 4] = [KeyGroup::Capture, KeyGroup::Output, KeyGroup::Tools, KeyGroup::Global];
 
     pub fn title(self) -> &'static str {
         match self {
             KeyGroup::Capture => "截图",
             KeyGroup::Output => "输出",
             KeyGroup::Tools => "工具",
+            KeyGroup::Global => "全局",
         }
     }
 }
@@ -55,7 +58,7 @@ pub struct KeyRowSpec {
     pub id: RowId,
     /// 行标签，同时用作冲突提示名（「按键 {label} 已被其他快捷键使用」）——两者本就同字。
     pub label: &'static str,
-    /// 所属子页签（ADR 0041），决定它出现在哪一组里。
+    /// 所属子页签，决定它出现在哪一组里。
     pub group: KeyGroup,
     pub bind: KeyBind,
     /// 读当前键位 `(虚拟键, 修饰键)`；`Plain` 行的修饰键恒为 0。
@@ -106,7 +109,7 @@ impl KeyRowSpec {
         }
     }
 
-    /// 覆盖层内组合键（保存 / 快速保存，ADR 0041）：键 + 修饰键一起记录。
+    /// 覆盖层内组合键（保存 / 快速保存）：键 + 修饰键一起记录。
     const fn combo(
         id: RowId,
         label: &'static str,
@@ -194,27 +197,35 @@ mod tests {
             })
             .collect();
         let want: Vec<(&str, String)> = vec![
-            // 顺序 = 元数据表顺序 = 各子页签内的界面顺序（ADR 0041）
-            ("截图", "F1".into()),
-            ("再次截图", "Shift+F1".into()),
+            // 顺序 = 元数据表顺序 = 各子页签内的界面顺序
+            ("截图", "Ctrl+1".into()),
+            ("再次截图", "Ctrl+Shift+1".into()),
             ("全屏", "F".into()),
             ("上次区域", "R".into()),
             ("保存", "Ctrl+S".into()),
-            ("快速保存", "Alt+S".into()),
-            ("贴图", "F3".into()),
-            ("贴图边框", "Ctrl+F3".into()),
-            ("长截图", "S".into()),
+            ("快速保存", "Ctrl+Shift+S".into()),
+            ("贴图", "Ctrl+2".into()),
+            ("贴图边框", "Y".into()),
+            ("长截图", "L".into()),
             ("移动", "V".into()),
             ("矩形", "1".into()),
-            ("箭头", "2".into()),
-            ("文本", "3".into()),
-            ("模糊", "4".into()),
-            ("荧光笔", "5".into()),
-            ("聚光灯", "6".into()),
-            ("序号", "7".into()),
-            ("直线", "8".into()),
-            ("椭圆", "9".into()),
-            ("手绘", "0".into()),
+            ("椭圆", "2".into()),
+            ("直线", "3".into()),
+            ("箭头", "4".into()),
+            ("手绘", "5".into()),
+            ("荧光笔", "6".into()),
+            ("模糊", "7".into()),
+            ("文本", "8".into()),
+            ("序号", "9".into()),
+            ("聚光灯", "0".into()),
+            ("显示/隐藏贴图", "Ctrl+Shift+2".into()),
+            ("录屏", "Ctrl+Alt+R".into()),
+            ("恢复贴图", "Ctrl+3".into()),
+            ("自定义截图", "Alt+1".into()),
+            ("窗口实时贴图", "Alt+W".into()),
+            ("窗口置顶", "Ctrl+Alt+T".into()),
+            ("步骤记录", "未设置".into()),
+            ("资源管理器贴图", "Alt+`".into()),
         ];
         assert_eq!(got, want);
     }
@@ -275,7 +286,7 @@ mod tests {
     #[test]
     fn non_key_rows_have_no_spec() {
         let cfg = Config::default();
-        for id in [RowId::ResetKeys, RowId::Widenote, RowId::Autostart] {
+        for id in [RowId::ResetKeys, RowId::Autostart] {
             assert!(spec(id).is_none(), "{id:?} 不是快捷键行");
             assert_eq!(super::super::conflict_for(&cfg, id, 0x7A, 0), None, "{id:?} 不参与冲突");
         }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 上次保存格式与目录的运行时记忆（OUT-2）：覆盖层线程写入，主线程在截图结束时
+//! 上次保存格式与目录的运行时记忆：覆盖层线程写入，主线程在截图结束时
 //! 取出并写回配置（`Config::last_save_ext` / `last_save_dir`）。
 //! 从 `app` 拆出：这两项属于输出职责，且 `app/mod.rs` 已接近单文件规模上限。
 

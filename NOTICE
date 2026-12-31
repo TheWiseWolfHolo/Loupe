@@ -1,0 +1,32 @@
+Loupe
+Copyright (C) 2026 TheWiseWolfHolo and contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License, version 3 only (GPL-3.0-only), as
+published by the Free Software Foundation. See the LICENSE file for the full
+license text.
+
+Upstream Attribution (GPLv3 Section 5(a) Notice)
+------------------------------------------------
+
+Loupe is an independently maintained derivative work originally forked from
+AirSnip (轻截):
+
+  - Upstream project: AirSnip (https://github.com/bd-dxg/airsnip)
+  - Upstream license: GNU General Public License v3.0 (GPL-3.0-only)
+
+Since forking, Loupe has undergone extensive modification and feature
+development (including the Achromatic Crystal / liquid-glass UI redesign,
+offline PP-OCRv5 subprocess architecture, 15-category offline privacy
+redaction, optional MI-GAN inpainting, native Media Foundation MP4 and WASAPI
+screen recording, step recorder, dual-signed Ed25519 + ML-DSA-65 updates,
+DPAPI secret encryption, and local CLI / stdio MCP integration). Upstream
+AirSnip commit history and Loupe release modification dates are preserved in
+the Git repository.
+
+Third-Party Components
+----------------------
+
+Rust crate dependencies, Phosphor duotone UI iconography, and optional
+on-demand offline inference models / runtimes are listed with their respective
+licenses in THIRD-PARTY.md.

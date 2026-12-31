@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 面板布局计算（M3）：行几何原语 + 总高度。
-//! 各分类「放哪些行」在 `sections`（ADR 0041 之后那边更长，故按职责拆开）。
+//! 面板布局计算：行几何原语 + 总高度。
+//! 各分类「放哪些行」在 `sections`（之后那边更长，故按职责拆开）。
 //! 类型定义留在父模块 `controls`。
 
 use crate::overlay::geometry::SelRect;
 
 use super::{
-    CELLPAD, CLEAR_BTN, CLEAR_GAP, CONTENT_HEADER_H, H, HOVER_PAD, INPUT_H, Item, KEY_ROW_H, KEYCAP_H, KEYCAP_W,
-    KeyGroup, Layout, NAV_H, NAV_W, PAD, ROW_H, Row, RowId, RowKind, Section, TOGGLE_W, W, sections,
+    CELLPAD, CLEAR_BTN, CLEAR_GAP, CONTENT_HEADER_H, H, HOVER_PAD, INPUT_H, Item, KEY_ROW_H, KEYCAP_H, Layout, NAV_H,
+    NAV_W, PAD, ROW_H, Row, RowId, RowKind, Section, TOGGLE_W, W, sections,
 };
 
 /// 内容区 [left, right] 外扩 `HOVER_PAD` 得到悬停高亮矩形（四周留出内边距）。
@@ -49,7 +49,7 @@ pub(super) fn mk_row(id: RowId, kind: RowKind, label: &'static str, y: i32, s: f
             w: cw,
             h,
         },
-        // 只有键帽行带清除按钮；其余行给零尺寸，命中测试永不命中（SYS-2）
+        // 只有键帽行带清除按钮；其余行给零尺寸，命中测试永不命中
         clear: if kind == RowKind::KeyCap {
             SelRect {
                 x: w - pad - btn,
@@ -63,14 +63,13 @@ pub(super) fn mk_row(id: RowId, kind: RowKind, label: &'static str, y: i32, s: f
     }
 }
 
-/// 快捷键单元格（ADR 0041：**标签左、键帽右**并排）：
+/// 快捷键单元格（**标签左、键帽右**并排）：
 /// 标签垂直居中在左，右侧固定宽的键帽框，最右是清除按钮（不压键帽）。
-pub(super) fn mk_key_cell(id: RowId, label: &'static str, x: i32, y: i32, w: i32, s: f32) -> Row {
+pub(super) fn mk_key_cell(id: RowId, label: &'static str, x: i32, y: i32, w: i32, cap: i32, s: f32) -> Row {
     let h = (KEY_ROW_H as f32 * s) as i32;
     let cellpad = (CELLPAD as f32 * s) as i32;
     let btn = (CLEAR_BTN as f32 * s) as i32;
     let gap = (CLEAR_GAP as f32 * s) as i32;
-    let cap = (KEYCAP_W as f32 * s) as i32;
     let caph = (KEYCAP_H as f32 * s) as i32;
     // 内容区 = 单元格左右各缩进 `CELLPAD`；悬停高亮再外扩 `HOVER_PAD`
     let (content_l, content_r) = (x + cellpad, x + w - cellpad);
@@ -97,7 +96,7 @@ pub(super) fn mk_key_cell(id: RowId, label: &'static str, x: i32, y: i32, w: i32
     }
 }
 
-/// 整行宽的输入框控件（OUT-2 / ADR 0041：文件名模板）：`label` 仍画在左侧，
+/// 整行宽的输入框控件（文件名模板）：`label` 仍画在左侧，
 /// 输入框从标签右侧一直伸到内容区右缘（比标准 260px 控件区宽得多，长文件名不用翻滚着改）。
 pub(super) fn mk_row_wide(id: RowId, kind: RowKind, label: &'static str, label_w: f32, y: i32, s: f32) -> Row {
     let mut row = mk_row(id, kind, label, y, s);
@@ -124,7 +123,7 @@ pub(super) fn mk_row_tall(id: RowId, kind: RowKind, label: &'static str, y: i32,
     row
 }
 
-/// 「工具栏」页的开关单元格（EDT-16）：标签在左、开关靠右，控件区就是开关本身。
+/// 「工具栏」页的开关单元格：标签在左、开关靠右，控件区就是开关本身。
 pub(super) fn mk_toggle_cell(id: RowId, label: &'static str, x: i32, y: i32, w: i32, s: f32) -> Row {
     let h = (ROW_H as f32 * s) as i32;
     let cellpad = (super::CELL_PAD as f32 * s) as i32;
@@ -148,55 +147,139 @@ pub(super) fn mk_toggle_cell(id: RowId, label: &'static str, x: i32, y: i32, w: 
     }
 }
 
-/// 构建布局：导航项 + 当前节内容；高度固定为 `H`（内容更高时按内容兜底）。
-/// 快捷键页的键帽只画 `KeyGroup::Capture`（测试与不关心子页签的调用方用这个）；
-/// 面板要用 `layout_with` 把当前组传进去。
-pub fn layout(section: Section, scale: f32) -> Layout {
-    layout_with(section, scale, KeyGroup::Capture)
+/// 「细节」页双列单元格：内容区 `[x, x + w]` 与标准行左右边距齐平，悬停向外扩 `HOVER_PAD`。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mk_tuning_cell(
+    id: RowId,
+    kind: RowKind,
+    label: &'static str,
+    x: i32,
+    y: i32,
+    w: i32,
+    control_w: i32,
+    s: f32,
+) -> Row {
+    let h = (ROW_H as f32 * s) as i32;
+    Row {
+        id,
+        kind,
+        label,
+        label_pad: 0,
+        hover: hover_rect(x, x + w, y, h, s),
+        rect: SelRect { x, y, w, h },
+        control: SelRect {
+            x: x + w - control_w,
+            y,
+            w: control_w,
+            h,
+        },
+        clear: SelRect { x: 0, y: 0, w: 0, h: 0 },
+    }
 }
 
-/// 带「当前子页签」的布局（设置面板用）。
-pub fn layout_with(section: Section, scale: f32, group: KeyGroup) -> Layout {
+/// 构建布局：导航项 + 当前节内容；高度固定为 `H`（内容更高时按内容兜底）。
+#[cfg(test)]
+pub fn layout(section: Section, scale: f32) -> Layout {
+    layout_with(
+        section,
+        scale,
+        super::AiTab::Model,
+        crate::translate::CloudOcrEngine::Local,
+    )
+}
+
+/// 带子页签与云端 OCR 引擎状态的布局（离屏测试用）。
+#[cfg(test)]
+pub fn layout_with(
+    section: Section,
+    scale: f32,
+    ai_tab: super::AiTab,
+    ocr_engine: crate::translate::CloudOcrEngine,
+) -> Layout {
+    layout_for_panel(section, scale, ai_tab, ocr_engine, None)
+}
+
+/// 带完整运行态（含 PrintScreen 接管警告插槽）的布局。
+pub fn layout_for_panel(
+    section: Section,
+    scale: f32,
+    ai_tab: super::AiTab,
+    ocr_engine: crate::translate::CloudOcrEngine,
+    printscreen_after: Option<RowId>,
+) -> Layout {
     let s = scale;
     let mut items = Vec::new();
     for sec in Section::ALL {
         items.push(Item::Nav(sec));
     }
-    // 内容区高度：各行伸到最底部的像素（行坐标已经是相对面板左上角的绝对值，
-    // 含节标题偏移，因此**不再叠加** `CONTENT_HEADER_H`；否则固定在底部的行会被算两遍）。
-    // 快捷键页取三组里**最高**的那组，否则切组时窗口会高度跳动。
+    let y0 = (CONTENT_HEADER_H as f32 * s) as i32;
+    // 窗口高度取各页及各子页签内容的最大值，切换分类或子页签时窗口不跳动
     let mut max_content = 0i32;
     for sec in Section::ALL {
-        for g in KeyGroup::ALL {
+        if sec == Section::Translate {
+            for tab in super::AiTab::ALL {
+                let engines: &[crate::translate::CloudOcrEngine] = if tab == super::AiTab::CloudOcr {
+                    &crate::translate::CloudOcrEngine::ALL
+                } else {
+                    &[crate::translate::CloudOcrEngine::Local]
+                };
+                for &eng in engines {
+                    let mut rows = Vec::new();
+                    let mut dummy_bar = None;
+                    sections::section_rows(sec, y0, s, tab, eng, None, &mut dummy_bar, &mut rows);
+                    let bottom = rows
+                        .iter()
+                        .filter_map(|it| match it {
+                            Item::Row(r) => Some(r.rect.y + r.rect.h),
+                            Item::Tab(t) => Some(t.rect.y + t.rect.h),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    max_content = max_content.max(bottom);
+                }
+            }
+        } else {
             let mut rows = Vec::new();
-            sections::section_rows(sec, (CONTENT_HEADER_H as f32 * s) as i32, s, g, &mut None, &mut rows);
+            let mut dummy_bar = None;
+            sections::section_rows(
+                sec,
+                y0,
+                s,
+                super::AiTab::Model,
+                crate::translate::CloudOcrEngine::Local,
+                if sec == Section::Hotkeys {
+                    printscreen_after
+                } else {
+                    None
+                },
+                &mut dummy_bar,
+                &mut rows,
+            );
             let bottom = rows
                 .iter()
                 .filter_map(|it| match it {
                     Item::Row(r) => Some(r.rect.y + r.rect.h),
-                    Item::Tab(t) => Some(t.rect.y + t.rect.h),
                     _ => None,
                 })
                 .max()
                 .unwrap_or(0);
             max_content = max_content.max(bottom);
-            if sec != Section::Hotkeys {
-                break; // 其余页与子页签无关，只算一次
-            }
         }
     }
-    // 当前节的内容行（实际绘制用）
     let mut tab_bar = None;
     sections::section_rows(
         section,
-        (CONTENT_HEADER_H as f32 * s) as i32,
+        y0,
         s,
-        group,
+        ai_tab,
+        ocr_engine,
+        printscreen_after,
         &mut tab_bar,
         &mut items,
     );
 
-    let nav_h = (NAV_H as f32 * s) as i32 * Section::ALL.len() as i32;
+    let nav_h = ((super::NAV_TOP_PAD + NAV_H * Section::ALL.len() as i32) as f32 * s) as i32;
     let fixed_h = (H as f32 * s) as i32;
     Layout {
         items,

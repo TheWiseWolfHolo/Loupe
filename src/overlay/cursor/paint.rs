@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 自绘光标（CAP-2）：白十字（默认）与抓手（按住空格移动选区）。
+//! 自绘光标：白十字（默认）与抓手（按住空格移动选区）。
 //! 方向 / 移动光标用系统内置（见 `super`），这里只画系统没有的形状。
-//! 画布尺寸随显示器 DPI 缩放（CAP-5）：4K / 200% 下十字与抓手不再只有一半大。
-//! 圆角光标（EDT-1）见 `super::radius`。
+//! 画布尺寸随显示器 DPI 缩放：4K / 200% 下十字与抓手不再只有一半大。
+//! 圆角光标见 `super::radius`。
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
@@ -256,7 +256,9 @@ mod tests {
             let mut px = vec![0u8; (s * s * 4) as usize];
             paint_hand(&mut px, s);
             let count = |rgb: [u8; 3]| {
-                px.chunks_exact(4)
+                px.as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|p| p[0] == rgb[2] && p[1] == rgb[1] && p[2] == rgb[0] && p[3] == 255)
                     .count()
             };

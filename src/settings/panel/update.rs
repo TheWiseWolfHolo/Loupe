@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 设置面板的更新动作（SYS-7）：从 `interact` 拆出，保证单文件不超过 300 行。
+//! 设置面板的更新动作：从 `interact` 拆出，保证单文件不超过 300 行。
 //!
 //! 网络与磁盘操作全部在后台线程，面板保持响应；进度经 `update::state` 与
 //! `WM_UPDATE_STATE` 消息回传，由 `wndproc` 重绘关于页。

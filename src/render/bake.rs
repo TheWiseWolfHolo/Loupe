@@ -1,40 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 导出烘焙（OUT-1/OUT-2）：把标注对象栅格化进裁剪结果图，
+//! 导出烘焙：把标注对象栅格化进裁剪结果图，
 //! 以及聚光（Glow）的「整图暗化 + 区域恢复原图亮度」效果。
 
 use tiny_skia::{Pixmap, Transform};
 
-use crate::editor::{Kind, Object, Point};
+use crate::editor::{DEFAULT_GLOW_OPACITY, Kind, Object, Point, effective_glow_opacity, glow_dim_k};
 
 use super::mask;
 
-/// 导出烘焙（OUT-1/OUT-2）：把标注对象栅格化进裁剪结果图。
+/// 导出烘焙：把标注对象栅格化进裁剪结果图。
 /// `origin` 是裁剪区域在覆盖层坐标系中的左上角；对象坐标减去它即为裁剪图坐标。
-/// 存在聚光（Glow）对象时：整图先暗化，再把各 Glow 区域恢复为原图亮度（聚光效果），
+/// 存在聚光（Glow）对象时：整图按聚光透明度暗化，再把各 Glow 区域恢复为原图亮度（聚光效果），
 /// 与屏幕显示一致；其余对象照常绘制。
 pub fn bake_objects(pixmap: &mut Pixmap, objects: &[Object], origin: (i32, i32)) {
     let transform = Transform::from_translate(-origin.0 as f32, -origin.1 as f32);
     if objects.iter().any(|o| matches!(o.kind, Kind::Glow { .. })) {
         // 备份原图，暗化后用于恢复 Glow 区域
         let backup = pixmap.clone();
-        dim_all(pixmap, 255 - 120);
+        let opacity = effective_glow_opacity(objects, DEFAULT_GLOW_OPACITY);
+        dim_all(pixmap, glow_dim_k(opacity));
         for obj in objects {
             if let Kind::Glow { a, b, corner } = &obj.kind {
                 restore_rect(pixmap, &backup, *a, *b, *corner, origin);
             }
         }
     }
+    // 第一遍：所有普通标注（含模糊 / 马赛克 / 智能擦除 / 形状 / 文本）
     for obj in objects {
-        if matches!(obj.kind, Kind::Glow { .. }) {
-            continue; // 已在上面处理，不重复绘制
+        if matches!(obj.kind, Kind::Glow { .. } | Kind::Watermark { .. }) {
+            continue;
         }
         super::draw_object_with(pixmap, obj, transform);
     }
+    // 第二遍：顶层水印（始终盖在马赛克/模糊与所有标注之上）
+    let full = (0, 0, pixmap.width() as i32, pixmap.height() as i32);
+    for obj in objects {
+        if matches!(obj.kind, Kind::Watermark { .. }) {
+            super::draw_watermark_object(pixmap, obj, full, full);
+        }
+    }
 }
 
-/// 全图暗化：RGB 通道乘 `k/256`（与覆盖层暗化同系数，M3）。
+/// 全图暗化：RGB 通道乘 `k/256`（与覆盖层暗化同系数）。
 fn dim_all(pixmap: &mut Pixmap, k: u32) {
-    for px in pixmap.data_mut().chunks_exact_mut(4) {
+    for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
         px[0] = ((px[0] as u32 * k) >> 8) as u8;
         px[1] = ((px[1] as u32 * k) >> 8) as u8;
         px[2] = ((px[2] as u32 * k) >> 8) as u8;
@@ -86,7 +95,7 @@ mod tests {
         p
     }
 
-    /// EDT-19：导出烘焙的平移不能把渐变挤出画布。
+    /// 导出烘焙的平移不能把渐变挤出画布。
     /// shader 不再自带变换（由 `fill_path` 统一施加），否则非 identity 平移时会被平移两次，
     /// 渐变整体移出画布、`Pad` 模式取端点色——屏幕上正常、导出变纯色。
     #[test]
@@ -143,5 +152,35 @@ mod tests {
         assert!(at(&p, 40, 40) > 200, "中心应恢复原图亮度（白）");
         assert!(at(&p, 20, 20) < 150, "左上圆角处应仍是暗化值");
         assert!(at(&p, 40, 20) > 200, "上直边应恢复原图亮度");
+    }
+
+    /// 聚光透明度可调：高不透明度使非聚光区显著更暗，低不透明度保持较亮。
+    #[test]
+    fn glow_opacity_controls_baked_backdrop_darkness() {
+        let mk = |opacity: u8| {
+            let mut p = canvas(40, 40);
+            let obj = Object {
+                kind: Kind::Glow {
+                    a: Point::new(10.0, 10.0),
+                    b: Point::new(30.0, 30.0),
+                    corner: 0.0,
+                },
+                style: Style::new([0, 0, 0, 255], 2.0).with_glow_opacity(opacity),
+            };
+            bake_objects(&mut p, &[obj], (0, 0));
+            p
+        };
+        let light = mk(25);
+        let dark = mk(85);
+        let bg_light = light.data()[0];
+        let bg_dark = dark.data()[0];
+        assert!(
+            bg_light > bg_dark + 100,
+            "25% 遮罩背景应显著亮于 85% 遮罩：light={bg_light}, dark={bg_dark}"
+        );
+        // 聚光区内部均保持原图纯白
+        let mid_off = (20 * 40 + 20) * 4;
+        assert_eq!(light.data()[mid_off], 255);
+        assert_eq!(dark.data()[mid_off], 255);
     }
 }

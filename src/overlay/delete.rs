@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 选中对象的单独删除（issue #71 / ADR 0032）：`Del` / `Backspace` 只移除当前选中的那一个对象，
+//! 选中对象的单独删除：`Del` / `Backspace` 只移除当前选中的那一个对象，
 //! 一步撤销可恢复，不连带撤销它之后画的东西。按键派发在 `wndproc`。
 //!
 //! 从 `annotate` 拆出独立模块：那个文件已接近 300 行上限，而删除的脏区判定
@@ -10,7 +10,7 @@ use crate::editor::{Document, Kind, Object};
 use super::geometry::{SelRect, expand_rect, union_rect};
 
 impl super::Overlay {
-    /// 删除选中对象（issue #71 / ADR 0032）。
+    /// 删除选中对象。
     /// 返回**是否真的删了**——为 `false` 时调用方把按键让给工具切换
     /// （`Del` / `Backspace` 可被用户绑成工具键，没选中对象时不该吃掉按键）。
     pub(super) fn on_delete_selected(&mut self) -> bool {
@@ -23,6 +23,10 @@ impl super::Overlay {
             return false;
         };
         let glow_before = glow_on(self.doc.objects());
+        let was_watermark = matches!(
+            self.doc.objects().get(index).map(|o| &o.kind),
+            Some(Kind::Watermark { .. })
+        );
         let Some(region) = delete_object(&mut self.doc, index) else {
             // 索引已失效（撤销/重做后索引会变，`on_undo` / `on_redo` 已清空选中）：只清选中
             self.selected = None;
@@ -30,15 +34,44 @@ impl super::Overlay {
         };
         let glow_off = glow_before && !glow_on(self.doc.objects());
         self.selected = None;
-        // 删掉的若是文本对象，第二行工具栏随之收起（EDT-4）
+        self.invalidate_smart_mask_session();
+        // 删掉的若是文本或水印对象，第二行工具栏随之更新
         self.refresh_toolbar();
         // 被删对象所在区域 + 工具栏（撤销按钮可用性变了）
-        let mut dirty = delete_dirty_region(region, self.selection, self.dirty_pad(), glow_off);
+        let region = self.doc_rect_to_canvas(region);
+        let mut dirty = delete_dirty_region(region, self.selection, self.dirty_pad(), glow_off || was_watermark);
         if let Some(bar) = self.bar.as_ref() {
             dirty = union_rect(Some(dirty), Some(expand_rect(bar.rect, 2))).unwrap_or(dirty);
         }
         self.repaint(dirty);
         true
+    }
+
+    /// 一键清空全部标注（`Ctrl+Shift+Delete` 或右键点击橡皮擦按钮），单步可撤销。
+    pub(super) fn clear_all_annotations(&mut self) {
+        if self.polyline_drawing {
+            self.cancel_polyline();
+        }
+        if self.is_editing_text() {
+            self.cancel_text();
+        }
+        if self.doc.is_empty() {
+            return;
+        }
+        self.doc.begin();
+        self.doc.clear();
+        self.doc.commit(true);
+        self.selected = None;
+        self.invalidate_smart_mask_session();
+        self.refresh_toolbar();
+        let (vw, vh) = (self.display.width() as i32, self.display.height() as i32);
+        self.repaint(SelRect {
+            x: 0,
+            y: 0,
+            w: vw,
+            h: vh,
+        });
+        self.show_notice_toast("已清空全部标注");
     }
 }
 
@@ -106,7 +139,7 @@ mod tests {
         })
     }
 
-    /// 删除单个对象（issue #71）：只移除目标那一个，其余保留；归档为**一步**撤销，
+    /// 删除单个对象：只移除目标那一个，其余保留；归档为**一步**撤销，
     /// `Ctrl+Z` 能原样恢复；越界索引不删也不污染历史。
     #[test]
     fn delete_one_object_keeps_others_and_is_one_undo_step() {

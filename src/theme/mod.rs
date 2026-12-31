@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 系统主题检测（SYS-6）+ 调色板（M3）：浅/深两套配色，
+//! 系统主题检测+ 调色板：浅/深两套配色，
 //! 覆盖层工具栏与设置面板共用；最终主题由 `resolve` 决定。
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -8,6 +8,10 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
+
+pub mod chrome;
+mod editorial;
+pub use editorial::{ACCENT_COLORREF, ACCENT_RGB, ACCENT_RGBA, DARK, DWM_DARK, DWM_LIGHT, LIGHT, PIN_BORDER};
 
 use crate::settings::ThemeSetting;
 
@@ -18,77 +22,60 @@ pub enum Theme {
     Dark,
 }
 
-/// 主题调色板：界面控件配色（工具栏、设置面板共用）。
+/// 主题调色板：界面控件配色（工具栏、设置面板、菜单与浮层共用）。
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    /// 面板/工具栏背景。
+    /// 主画布 / 悬浮层背景。不透明：半透明底会让下面的文字透上来干扰图标。
     pub bg: [u8; 4],
-    /// 外边框。
+    /// 次级表面（侧边栏、分段槽、键帽、按钮、未聚焦输入框）。
+    pub surface: [u8; 4],
+    /// 外边框（1px 暖灰描边）。
     pub border: [u8; 4],
-    /// 图标与文字主色。
+    /// 图标主色。
     pub icon: [u8; 4],
-    /// 图标与文字次级色（禁用态）。
+    /// 禁用态图标色（未选中但可点的工具用 `text_dim` 区分）。
     pub icon_dim: [u8; 4],
-    /// 组分隔线。
+    /// 组分隔线 / 结构细线。
     pub divider: [u8; 4],
-    /// 强调色（选中/激活）。
+    /// 强调色（陶土橙 #D97757：开关、单选点、选中指示、主按钮）。
     pub accent: [u8; 4],
-    /// 强调色软底色（激活按钮背景）。
+    /// 强调色软底（选中胶囊、悬停按钮底）。
     pub accent_soft: [u8; 4],
+    /// 小字强调文字色（满足 AA 对比度）。
+    pub accent_text: [u8; 4],
+    /// 实心强调底上的文字 / 滑钮 / 勾选色。
+    pub on_accent: [u8; 4],
+    /// 聚焦边框（编辑输入框 / 捕获键帽 / 展开下拉）。
+    pub focus: [u8; 4],
+    /// 聚焦软底。
+    pub focus_soft: [u8; 4],
     /// 色块描边。
     pub swatch_border: [u8; 4],
-    /// 荧光笔工具按钮的图标色（RGB + 未激活时的 alpha）。
-    /// 荧光黄在浅色工具栏上几乎看不见，浅色主题需换成暗金。
+    /// 荧光笔工具按钮的图标色。
     pub highlight_ink: [u8; 4],
-    /// 设置面板正文。
+    /// 正文主墨色。
     pub text: [u8; 4],
-    /// 设置面板次级文字（说明/描述）。
+    /// 次级墨色（说明、路径、未选中工具/页签）。
     pub text_dim: [u8; 4],
-    /// 设置面板悬停行背景。
+    /// 悬停行底色。
     pub row_hover: [u8; 4],
     /// 开关开（滑钮轨道）。
     pub toggle_on: [u8; 4],
     /// 开关关（轨道）。
     pub toggle_off: [u8; 4],
+    /// 语义状态：成功（快速保存、复制诊断）。
+    pub success: [u8; 4],
+    pub success_soft: [u8; 4],
+    pub success_border: [u8; 4],
+    /// 语义状态：警告（二次取消提示）。
+    pub warning: [u8; 4],
+    pub warning_soft: [u8; 4],
+    pub warning_border: [u8; 4],
+    /// 语义状态：错误。
+    pub error: [u8; 4],
+    pub error_soft: [u8; 4],
+    pub error_border: [u8; 4],
 }
-
-/// 深色配色（覆盖层工具栏现行风格）。
-pub const DARK: Palette = Palette {
-    bg: [32, 32, 32, 240],
-    border: [255, 255, 255, 60],
-    icon: [255, 255, 255, 235],
-    icon_dim: [255, 255, 255, 70],
-    divider: [255, 255, 255, 40],
-    accent: [26, 115, 232, 255],
-    accent_soft: [26, 115, 232, 90],
-    swatch_border: [0, 0, 0, 120],
-    // 深色工具栏上用荧光黄最贴近高亮效果
-    highlight_ink: [255, 230, 0, 160],
-    text: [255, 255, 255, 235],
-    text_dim: [150, 150, 150, 255],
-    row_hover: [255, 255, 255, 18],
-    toggle_on: [26, 115, 232, 255],
-    toggle_off: [120, 120, 120, 255],
-};
-
-/// 浅色配色（白色底、深色字）。
-pub const LIGHT: Palette = Palette {
-    bg: [248, 248, 248, 246],
-    border: [0, 0, 0, 45],
-    icon: [40, 40, 40, 235],
-    icon_dim: [40, 40, 40, 65],
-    divider: [0, 0, 0, 25],
-    accent: [26, 115, 232, 255],
-    accent_soft: [26, 115, 232, 40],
-    swatch_border: [0, 0, 0, 60],
-    // 浅底上用暗金：纯荧光黄（#FFE600）在 #F8F8F8 上对比度不足，看不清
-    highlight_ink: [166, 124, 0, 220],
-    text: [40, 40, 40, 255],
-    text_dim: [120, 120, 120, 255],
-    row_hover: [0, 0, 0, 10],
-    toggle_on: [26, 115, 232, 255],
-    toggle_off: [180, 180, 180, 255],
-};
 
 /// 根据设置解析最终主题：跟随系统则读注册表。
 pub fn resolve(setting: ThemeSetting) -> Theme {

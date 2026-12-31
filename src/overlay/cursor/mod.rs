@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 光标（CAP-2 / EDT-7）：按鼠标位置实时选择形状——
+//! 光标：按鼠标位置实时选择形状——
 //! 手柄 → 对应方向缩放光标、空格 → 抓手、对象内部 → 十字（要画新标注）、
 //! `Ctrl` + 对象与选中对象包围框边缘 → 四向移动。
-//! 判定直接复用 `pick::pick_target`，保证「看到的光标 = 按下会发生的事」（ADR 0023）。
+//! 判定直接复用 `pick::pick_target`，保证「看到的光标 = 按下会发生的事」。
 //! 自绘形状（十字 / 抓手）见 `paint`，方向与移动光标用系统内置。
 
 mod paint;
@@ -13,8 +13,8 @@ use paint::cross_cursor;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, HCURSOR, IDC_ARROW, IDC_CROSS, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    LoadCursorW, SetCursor,
+    GetCursorPos, HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, SetCursor,
 };
 use windows::core::PCWSTR;
 
@@ -31,15 +31,19 @@ pub(super) const CANVAS_BASE: f32 = 32.0;
 pub(super) enum Shape {
     /// 系统箭头：覆盖层工具栏上（按钮是点击目标，不是绘制区）。
     Arrow,
+    /// 文本选字 I-Beam 光标（原位 OCR 悬停文字行时）。
+    IBeam,
+    /// 系统手型点击指针（智能打码候选细框可单击开关）。
+    Pointer,
     Cross,
     Hand,
     /// 四向移动（对象本体、曲线控制柄、选区移动）。
     Move,
     NS,
     WE,
-    NWSE,
-    NESW,
-    /// 圆角控制柄（EDT-1）：自绘圆弧光标，Win32 没有内置对应形状。
+    Nwse,
+    Nesw,
+    /// 圆角控制柄：自绘圆弧光标，Win32 没有内置对应形状。
     Radius,
 }
 
@@ -47,13 +51,15 @@ impl Shape {
     fn cursor(self, ui: Ui) -> HCURSOR {
         match self {
             Shape::Arrow => load(IDC_ARROW),
+            Shape::IBeam => load(IDC_IBEAM),
+            Shape::Pointer => load(IDC_HAND),
             Shape::Cross => cross_cursor(ui),
             Shape::Hand => paint::hand_cursor(ui),
             Shape::Move => load(IDC_SIZEALL),
             Shape::NS => load(IDC_SIZENS),
             Shape::WE => load(IDC_SIZEWE),
-            Shape::NWSE => load(IDC_SIZENWSE),
-            Shape::NESW => load(IDC_SIZENESW),
+            Shape::Nwse => load(IDC_SIZENWSE),
+            Shape::Nesw => load(IDC_SIZENESW),
             Shape::Radius => radius::radius_cursor(ui),
         }
     }
@@ -65,7 +71,7 @@ fn load(id: PCWSTR) -> HCURSOR {
 }
 
 /// 窗口类默认光标（系统十字）：真正的光标由 `WM_SETCURSOR` 主动 `SetCursor`，
-/// 这里只做兜底——窗口类不持有会随 DPI 重建的自绘光标句柄（CAP-5）。
+/// 这里只做兜底——窗口类不持有会随 DPI 重建的自绘光标句柄。
 pub(in crate::overlay) fn class_cursor() -> HCURSOR {
     load(IDC_CROSS)
 }
@@ -75,8 +81,8 @@ fn sel_shape(h: Handle) -> Shape {
     match h {
         Handle::N | Handle::S => Shape::NS,
         Handle::E | Handle::W => Shape::WE,
-        Handle::NW | Handle::SE => Shape::NWSE,
-        Handle::NE | Handle::SW => Shape::NESW,
+        Handle::NW | Handle::SE => Shape::Nwse,
+        Handle::NE | Handle::SW => Shape::Nesw,
         Handle::Move => Shape::Move,
     }
 }
@@ -86,12 +92,15 @@ fn obj_shape(h: ObjHandle) -> Shape {
     match h {
         ObjHandle::N | ObjHandle::S => Shape::NS,
         ObjHandle::E | ObjHandle::W => Shape::WE,
-        ObjHandle::NW | ObjHandle::SE => Shape::NWSE,
-        ObjHandle::NE | ObjHandle::SW => Shape::NESW,
-        // 箭头端点：拖动即拉长 / 改向；直线端点同理；圆角控制柄：自绘圆弧光标
-        ObjHandle::ArrowFrom | ObjHandle::ArrowTo | ObjHandle::LineFrom | ObjHandle::LineTo | ObjHandle::Move => {
-            Shape::Move
-        }
+        ObjHandle::NW | ObjHandle::SE => Shape::Nwse,
+        ObjHandle::NE | ObjHandle::SW => Shape::Nesw,
+        // 箭头端点：拖动即拉长 / 改向；直线端点与折线顶点同理；圆角控制柄：自绘圆弧光标
+        ObjHandle::ArrowFrom
+        | ObjHandle::ArrowTo
+        | ObjHandle::LineFrom
+        | ObjHandle::LineTo
+        | ObjHandle::Vertex(_)
+        | ObjHandle::Move => Shape::Move,
         ObjHandle::Radius => Shape::Radius,
     }
 }
@@ -115,8 +124,15 @@ impl super::Overlay {
     }
 
     /// 当前位置的光标形状。直接复用 `interaction::on_lbutton_down` 的命中判定
-    /// （`pick::pick_target`），保证「看到的光标 = 按下会发生的事」（ADR 0023）。
+    /// （`pick::pick_target`），保证「看到的光标 = 按下会发生的事」。
     pub(super) fn cursor_at(&self, x: i32, y: i32) -> Shape {
+        if self.ocr_active() {
+            return if self.ocr_wants_ibeam() {
+                Shape::IBeam
+            } else {
+                Shape::Arrow
+            };
+        }
         // 拖动中：沿用按下时对应的形状，不因鼠标暂时离开手柄而变回十字
         if let Some(d) = &self.obj_drag {
             return obj_shape(d.handle);
@@ -130,21 +146,33 @@ impl super::Overlay {
         if self.draft.is_some() {
             return Shape::Cross;
         }
-        // 工具栏与弹出面板（字体列表 / 取色 / 线型 / 徽标形态）是点击目标而非绘制区：鼠标在其上时用系统箭头
+        // 工具栏与弹出面板（字体列表 / 取色 / 线型 / 徽标形态 / 新版工具栏浮层）是点击目标而非绘制区
         if self.over_font_list(x, y)
             || self.over_color_panel(x, y)
             || self.over_line_menu(x, y)
             || self.over_badge_menu(x, y)
+            || self.over_toolbar_popover(x, y)
         {
             return Shape::Arrow;
         }
-        // 取色拖动中即使移出面板也保持箭头，避免拖出边界时闪回十字
-        if self.color_panel.as_ref().is_some_and(|p| p.dragging()) {
+        // 取色拖动或滑条拖动中即使移出控件也保持箭头，避免拖出边界时闪回十字
+        if self.color_panel_dragging() || self.blur_slider_drag.is_some() || self.size_slider_drag.is_some() {
             return Shape::Arrow;
+        }
+        if self.bar_drag.is_some() {
+            return Shape::Move;
         }
         if let Some(bar) = &self.bar
-            && super::geometry::in_rect(bar.rect, x, y)
+            && bar.contains_chrome(x, y)
         {
+            return if bar.grip.is_some_and(|g| super::geometry::in_rect(g, x, y)) {
+                Shape::Move
+            } else {
+                Shape::Arrow
+            };
+        }
+        // 外置浮动滚动条：悬停或拖拽滑块时保持系统箭头，不切十字画笔
+        if self.edit_scrollbar_dragging() || self.over_edit_scrollbar(x, y) {
             return Shape::Arrow;
         }
         // 空格按住时抓手优先：此时鼠标在哪都能拖选区（cursor_at 先跳过工具栏判定）
@@ -157,8 +185,15 @@ impl super::Overlay {
             PickTarget::CurveCtrl(_) => Shape::Move,
             PickTarget::SelHandle(h) => sel_shape(h),
             PickTarget::MoveSelection | PickTarget::ObjBody(_) => Shape::Move,
-            // 对象内部与空白都走绘制通道：十字才是诚实的（ADR 0023 §5）
-            PickTarget::Inside(_) | PickTarget::InsideEmpty | PickTarget::None => Shape::Cross,
+            // 智能打码候选细框悬停时显示手型，提示单击可逐块开关；其余区域走十字绘制
+            PickTarget::Inside(_) | PickTarget::InsideEmpty => {
+                if self.hit_smart_mask_candidate(x, y).is_some() {
+                    Shape::Pointer
+                } else {
+                    Shape::Cross
+                }
+            }
+            PickTarget::None => Shape::Cross,
         }
     }
 }
@@ -175,25 +210,26 @@ mod tests {
             (ObjHandle::S, Shape::NS),
             (ObjHandle::E, Shape::WE),
             (ObjHandle::W, Shape::WE),
-            (ObjHandle::NW, Shape::NWSE),
-            (ObjHandle::SE, Shape::NWSE),
-            (ObjHandle::NE, Shape::NESW),
-            (ObjHandle::SW, Shape::NESW),
+            (ObjHandle::NW, Shape::Nwse),
+            (ObjHandle::SE, Shape::Nwse),
+            (ObjHandle::NE, Shape::Nesw),
+            (ObjHandle::SW, Shape::Nesw),
             (ObjHandle::Move, Shape::Move),
             (ObjHandle::ArrowFrom, Shape::Move),
             (ObjHandle::ArrowTo, Shape::Move),
             (ObjHandle::LineFrom, Shape::Move),
             (ObjHandle::LineTo, Shape::Move),
+            (ObjHandle::Vertex(0), Shape::Move),
             (ObjHandle::Radius, Shape::Radius),
         ] {
             assert_eq!(obj_shape(h), s, "对象手柄 {h:?} 光标映射错误");
         }
         assert_eq!(sel_shape(Handle::N), Shape::NS);
         assert_eq!(sel_shape(Handle::W), Shape::WE);
-        assert_eq!(sel_shape(Handle::NW), Shape::NWSE);
-        assert_eq!(sel_shape(Handle::SE), Shape::NWSE);
-        assert_eq!(sel_shape(Handle::NE), Shape::NESW);
-        assert_eq!(sel_shape(Handle::SW), Shape::NESW);
+        assert_eq!(sel_shape(Handle::NW), Shape::Nwse);
+        assert_eq!(sel_shape(Handle::SE), Shape::Nwse);
+        assert_eq!(sel_shape(Handle::NE), Shape::Nesw);
+        assert_eq!(sel_shape(Handle::SW), Shape::Nesw);
         assert_eq!(sel_shape(Handle::Move), Shape::Move);
     }
 }

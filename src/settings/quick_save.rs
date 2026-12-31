@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 快速保存配置（OUT-2 / ADR 0041）：**目录 + 文件名模板**（分开）+ 格式 + 同名策略 +
+//! 快速保存配置：**目录 + 文件名模板**（分开）+ 格式 + 同名策略 +
 //! 通知 / 剪贴板开关。
 //!
 //! 为什么把路径拆成两段：目录靠资源管理器选（用户不该手打一长串路径），文件名才需要
@@ -7,19 +7,19 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 默认保存目录（`%USERPROFILE%\Pictures\airsnip`，沿用旧默认位置）。
-pub const DEFAULT_DIR: &str = r"%USERPROFILE%\Pictures\airsnip";
-/// 默认文件名模板（不含扩展名；与旧的「日期 + 时间」命名等价）。
-pub const DEFAULT_NAME: &str = "airsnip_$yyyy$-$MM$-$dd$_$HH$-$mm$-$ss$";
+/// 默认保存目录（`%USERPROFILE%\Pictures\Loupe`）。
+pub const DEFAULT_DIR: &str = r"%USERPROFILE%\Pictures\Loupe";
+/// 默认文件名模板（不含扩展名）。
+pub const DEFAULT_NAME: &str = "loupe_$yyyy$-$MM$-$dd$_$HH$-$mm$-$ss$";
 
-/// 快速保存的图片格式（扩展名）（OUT-2）。
+/// 快速保存的图片格式（扩展名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SaveFormat {
     /// `.png`（默认，无损）。
     #[default]
     #[serde(rename = "png")]
     Png,
-    /// `.jpg`（质量 90）。
+    /// `.jpg`（使用配置中的 JPEG 导出画质）。
     #[serde(rename = "jpg")]
     Jpeg,
     /// `.webp`（无损 VP8L）。
@@ -49,7 +49,7 @@ impl SaveFormat {
     }
 }
 
-/// 目标文件已存在时的处理（OUT-2 / ADR 0041）。
+/// 目标文件已存在时的处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ExistingFile {
     /// 自动追加 `-1`、`-2`…（默认）：永不出错，也永不丢数据。
@@ -72,14 +72,14 @@ impl ExistingFile {
     }
 }
 
-/// 快速保存配置（OUT-2 / ADR 0041，设置面板「保存」页）。
+/// 快速保存配置（设置面板「保存」页）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuickSaveConfig {
     /// 保存目录（资源管理器选择）。`None` = 未设置，用 [`DEFAULT_DIR`]。
     /// 仍支持 `%VAR%` 展开（迁移自旧的整条路径模板时目录段可能带变量）。
     pub dir: Option<String>,
-    /// 文件名模板（**不含扩展名**，可含 `$yyyy$` 等变量）。`None` = 用 [`DEFAULT_NAME`]。
+    /// 文件名模板（**不含扩展名**，可含 `$yyyy$`、`$process$`、`$title$`、`$w$`、`$h$`、`$uuid7$` 等变量）。`None` = 用 [`DEFAULT_NAME`]。
     pub name: Option<String>,
     pub format: SaveFormat,
     pub on_exist: ExistingFile,
@@ -101,7 +101,7 @@ impl Default for QuickSaveConfig {
             format: SaveFormat::Png,
             on_exist: ExistingFile::Rename,
             notify: true,
-            also_copy: false,
+            also_copy: true,
             legacy_template: None,
         }
     }
@@ -166,15 +166,15 @@ impl QuickSaveConfig {
 mod tests {
     use super::*;
 
-    /// 默认值：目录走 `Pictures\airsnip`、文件名是日期 + 时间模板；
-    /// 同名自动加序号、显示通知、不复制剪贴板、PNG。
+    /// 默认值：目录走 `Pictures\Loupe`、文件名是日期 + 时间模板；
+    /// 同名自动加序号、显示通知、同时复制剪贴板（对齐 PixPin）、PNG。
     #[test]
     fn defaults_match_decisions() {
         let d = QuickSaveConfig::default();
         assert_eq!(d.format, SaveFormat::Png);
         assert_eq!(d.on_exist, ExistingFile::Rename);
         assert!(d.notify, "通知默认开");
-        assert!(!d.also_copy, "复制剪贴板默认关");
+        assert!(d.also_copy, "保存后同时复制剪贴板默认开");
         assert_eq!(d.dir_or_default(), DEFAULT_DIR);
         assert_eq!(d.name_or_default(), DEFAULT_NAME);
         assert_eq!(
@@ -206,11 +206,11 @@ mod tests {
     #[test]
     fn legacy_template_migrates_into_dir_and_name() {
         let mut cfg = QuickSaveConfig {
-            legacy_template: Some(r"%USERPROFILE%\Pictures\airsnip\$ts$".into()),
+            legacy_template: Some(r"%USERPROFILE%\Pictures\loupe\$ts$".into()),
             ..Default::default()
         };
         cfg.migrate();
-        assert_eq!(cfg.dir.as_deref(), Some(r"%USERPROFILE%\Pictures\airsnip"));
+        assert_eq!(cfg.dir.as_deref(), Some(r"%USERPROFILE%\Pictures\loupe"));
         assert_eq!(cfg.name.as_deref(), Some("$ts$"));
         assert!(cfg.legacy_template.is_none(), "迁移后应清空遗留字段");
 
@@ -245,7 +245,7 @@ mod tests {
                 format: SaveFormat::Webp,
                 on_exist: ExistingFile::Overwrite,
                 notify: false,
-                also_copy: true,
+                also_copy: false,
                 legacy_template: None,
             },
             ..Default::default()
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(back.quick_save.format, SaveFormat::Webp);
         assert_eq!(back.quick_save.on_exist, ExistingFile::Overwrite);
         assert!(!back.quick_save.notify);
-        assert!(back.quick_save.also_copy);
+        assert!(!back.quick_save.also_copy);
 
         // 旧配置（0.12 及以前）没有 [quick_save] 段
         let old: crate::settings::Config = toml::from_str("[hotkey]\nscreenshot_key = 0x70\n").unwrap();
@@ -278,5 +278,23 @@ mod tests {
         for e in ExistingFile::ALL {
             assert!(!e.title().is_empty());
         }
+    }
+
+    /// 新模板变量（$process$ / $title$ / $w$ / $h$ / $uuid7$）可随快速保存配置原样拼接与往返。
+    #[test]
+    fn extended_template_placeholders_roundtrip() {
+        let tpl = "shot_$process$_$title$_$w$x$h$_$uuid7$";
+        let cfg = crate::settings::Config {
+            quick_save: QuickSaveConfig {
+                dir: Some(r"D:\shots".into()),
+                name: Some(tpl.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(cfg.quick_save.template(), format!(r"D:\shots\{tpl}"));
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: crate::settings::Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.quick_save.name.as_deref(), Some(tpl));
     }
 }

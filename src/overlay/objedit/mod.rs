@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 对象二次编辑（§4.3 / EDT-7）：选中对象的包围框与八向控制柄、拖动移动与缩放、
+//! 对象二次编辑（§4.3）：选中对象的包围框与八向控制柄、拖动移动与缩放、
 //! 删除与层级调整（置顶/置底）。
 //!
 //! 文件分工：本文件是手柄几何与命中，`drag` 是拖动/删除/层级的状态机与脏区重绘，
@@ -30,15 +30,17 @@ pub(super) enum ObjHandle {
     NW,
     SE,
     SW,
-    /// 箭头起点（EDT-2）：拖动拉长 / 改向。
+    /// 箭头起点：拖动拉长 / 改向。
     ArrowFrom,
     /// 箭头终点（尖端）。
     ArrowTo,
-    /// 直线起点（EDT-13）：拖动改向 / 拉伸。
+    /// 直线起点：拖动改向 / 拉伸。
     LineFrom,
-    /// 直线终点（EDT-13）。
+    /// 直线终点。
     LineTo,
-    /// 圆角控制柄（EDT-1）：拖拽改变矩形类对象的圆角半径。
+    /// 折线顶点控制柄：按顶点下标拖动单个顶点改形。
+    Vertex(usize),
+    /// 圆角控制柄：拖拽改变矩形类对象的圆角半径。
     Radius,
 }
 
@@ -65,6 +67,8 @@ pub(super) struct ObjDrag {
     py: i32,
     /// 是否发生过实际变化（无变化不进撤销栈）。
     moved: bool,
+    /// 是否通过 `Alt+拖动` 克隆新建的对象（未拖动松手时回滚删除）。
+    cloned: bool,
 }
 
 /// 对象包围盒的像素矩形（含线宽 / 文本测量余量）。
@@ -93,10 +97,13 @@ fn handle_point(f: SelRect, h: ObjHandle) -> (f32, f32) {
         ObjHandle::NE => (x1, y0),
         ObjHandle::SW => (x0, y1),
         ObjHandle::SE => (x1, y1),
-        // 箭头端点手柄不基于包围框（见 `frame::draw_frame` 的早退分支），不参与此处布局
-        ObjHandle::ArrowFrom | ObjHandle::ArrowTo | ObjHandle::Radius | ObjHandle::LineFrom | ObjHandle::LineTo => {
-            (cx, cy)
-        }
+        // 箭头/直线端点与折线顶点手柄不基于包围框（见 `frame::draw_frame` 的早退分支），不参与此处布局
+        ObjHandle::ArrowFrom
+        | ObjHandle::ArrowTo
+        | ObjHandle::Radius
+        | ObjHandle::LineFrom
+        | ObjHandle::LineTo
+        | ObjHandle::Vertex(_) => (cx, cy),
     }
 }
 
@@ -121,7 +128,7 @@ pub(super) fn radius_delta(dx: i32, dy: i32) -> f32 {
 
 /// 命中对象手柄：箭头只有两端点手柄（没有包围框），其余对象为八个控制柄。
 /// 「内部整体移动」不在此判定：未填充矩形的内部是空白，按下应当能画新标注；
-/// 拖动已有对象由 `interaction` 在对象命中（`hit_object`）后发起（EDT-7）。
+/// 拖动已有对象由 `interaction` 在对象命中（`hit_object`）后发起。
 pub(in crate::overlay) fn hit_handle(obj: &Object, x: i32, y: i32, ui: Ui) -> Option<ObjHandle> {
     let pick = pick_radius(ui) as f32;
     if let Kind::Arrow { from, to, .. } = &obj.kind {
@@ -132,13 +139,23 @@ pub(in crate::overlay) fn hit_handle(obj: &Object, x: i32, y: i32, ui: Ui) -> Op
         }
         return None;
     }
-    // EDT-13 直线：只有头尾两个端点手柄（与箭头一致，不做包围框缩放）
-    if let Kind::Line { from, to } = &obj.kind {
+    // 直线：只有头尾两个端点手柄（与箭头一致，不做包围框缩放）
+    if let Kind::Line { from, to, .. } = &obj.kind {
         for (h, p) in [(ObjHandle::LineFrom, from), (ObjHandle::LineTo, to)] {
             if (p.x - x as f32).abs() <= pick && (p.y - y as f32).abs() <= pick {
                 return Some(h);
             }
         }
+        return None;
+    }
+    // 折线：逐顶点圆形手柄，支持原地拖动单个顶点
+    if matches!(obj.kind, Kind::Polyline { .. }) {
+        return obj
+            .kind
+            .hit_polyline_vertex(crate::editor::Point::new(x as f32, y as f32), pick)
+            .map(ObjHandle::Vertex);
+    }
+    if matches!(obj.kind, Kind::Watermark { .. }) {
         return None;
     }
     let f = frame_of(obj);
@@ -167,7 +184,7 @@ pub(in crate::overlay) fn hit_handle(obj: &Object, x: i32, y: i32, ui: Ui) -> Op
     None
 }
 
-/// Shift 移动约束（EDT-7）：锁定到位移较大的轴（水平或垂直）。
+/// Shift 移动约束：锁定到位移较大的轴（水平或垂直）。
 pub(super) fn lock_axis(dx: i32, dy: i32) -> (i32, i32) {
     if dx.abs() >= dy.abs() { (dx, 0) } else { (0, dy) }
 }
@@ -315,6 +332,7 @@ mod tests {
                 b,
                 radius: 16.0,
                 corner: 0.0,
+                mode: crate::editor::BlurMode::Gaussian,
             },
             Kind::Glow { a, b, corner: 0.0 },
         ] {
@@ -366,7 +384,7 @@ mod tests {
         assert_eq!(radius_delta(0, 0), 0.0);
     }
 
-    /// 高 DPI 下命中半径放大：原本勉强能点到的手柄在 4K 上更好点（CAP-5）。
+    /// 高 DPI 下命中半径放大：原本勉强能点到的手柄在 4K 上更好点。
     #[test]
     fn handle_hit_radius_scales_with_dpi() {
         let obj = rect_obj((50.0, 50.0), (250.0, 150.0));
@@ -433,13 +451,14 @@ mod tests {
         assert_eq!(hit_handle(&arrow, f.x, f.y, base()), None, "箭头不应有包围框手柄");
     }
 
-    /// EDT-13 直线：只有头尾两个端点手柄（不是八向包围框手柄）。
+    /// 直线：只有头尾两个端点手柄（不是八向包围框手柄）。
     #[test]
     fn line_handles_are_endpoints_only() {
         let line = Object {
             kind: Kind::Line {
                 from: Point::new(40.0, 200.0),
                 to: Point::new(200.0, 60.0),
+                wavy: false,
             },
             style: Style::new([255, 0, 0, 255], 4.0),
         };
@@ -499,5 +518,49 @@ mod tests {
         let n = resized(f, ObjHandle::NW, 20, 10);
         assert_eq!((n.x0, n.y0), (20.0, 10.0));
         assert_eq!((n.x1, n.y1), (100.0, 50.0));
+    }
+
+    /// 折线：每个顶点都有独立顶点控制柄，支持按顶点下标命中与单步撤销改形。
+    #[test]
+    fn polyline_vertex_handles_hit_and_mutate_with_single_undo() {
+        let poly = Object {
+            kind: Kind::Polyline {
+                pts: std::sync::Arc::new(vec![
+                    Point::new(30.0, 40.0),
+                    Point::new(110.0, 40.0),
+                    Point::new(150.0, 120.0),
+                ]),
+                arrow: true,
+            },
+            style: Style::new([217, 119, 87, 255], 3.0),
+        };
+        assert_eq!(hit_handle(&poly, 30, 40, base()), Some(ObjHandle::Vertex(0)));
+        assert_eq!(hit_handle(&poly, 110, 40, base()), Some(ObjHandle::Vertex(1)));
+        assert_eq!(hit_handle(&poly, 150, 120, base()), Some(ObjHandle::Vertex(2)));
+        assert_eq!(hit_handle(&poly, 70, 40, base()), None, "线段中段不应命中顶点手柄");
+
+        // 模拟单步拖拽顶点入撤销栈并撤销复原
+        let mut doc = crate::editor::Document::new();
+        doc.begin();
+        doc.push(poly);
+        doc.commit(true);
+
+        doc.begin();
+        assert!(
+            doc.objects_mut()[0]
+                .kind
+                .move_polyline_vertex(1, Point::new(110.0, 80.0))
+        );
+        doc.commit(true);
+        let Kind::Polyline { pts, .. } = &doc.objects()[0].kind else {
+            panic!("应仍为折线");
+        };
+        assert_eq!(pts[1], Point::new(110.0, 80.0));
+
+        assert!(doc.undo());
+        let Kind::Polyline { pts, .. } = &doc.objects()[0].kind else {
+            panic!("撤销后应仍为折线");
+        };
+        assert_eq!(pts[1], Point::new(110.0, 40.0), "单步撤销应恢复原顶点位置");
     }
 }

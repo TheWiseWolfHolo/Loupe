@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 序号标记几何（EDT-12）：徽标圆 + 引线箭头的包围盒、引线起点与编号分配。
+//! 序号标记几何：徽标圆 + 引线箭头的包围盒、引线起点与编号分配。
 //! 从 `editor::mod` 拆出，保证单文件不超过 300 行。
 
 use super::{Bounds, Kind, Object, Point, Style, arrow_head_len};
@@ -35,7 +35,7 @@ pub(super) fn bounds(center: Point, tip: Point, radius: f32, style: &Style) -> B
     }
 }
 
-/// 引线起点（EDT-12）：徽标圆边缘上朝 `tip` 方向的点，避免引线盖住数字；
+/// 引线起点：徽标圆边缘上朝 `tip` 方向的点，避免引线盖住数字；
 /// `tip` 与圆心重合（只点一下没拖）时返回圆心。
 pub fn number_arrow_start(center: Point, tip: Point, radius: f32) -> Point {
     let (dx, dy) = (tip.x - center.x, tip.y - center.y);
@@ -46,7 +46,7 @@ pub fn number_arrow_start(center: Point, tip: Point, radius: f32) -> Point {
     Point::new(center.x + dx / len * radius, center.y + dy / len * radius)
 }
 
-/// 徽标内容（EDT-12 / EDT-20）：编号、对勾、叉号。
+/// 徽标内容：编号、对勾、叉号。
 ///
 /// 对勾 / 叉号**不占用编号**（`next_number` 只看 `Num`），所以在一张图里混着放也
 /// 不会让 1、2、3 跳号。
@@ -60,7 +60,181 @@ pub enum Badge {
     Cross,
 }
 
-/// 徽标形态（EDT-20）：工具栏下拉与配置记忆用，不带具体编号。
+/// 徽标视觉样式（5 种外观，保持 `BadgeMark` 枚举不变以兼容配置层）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BadgeStyle {
+    /// 实心圆底 + 自动反白文字（默认）。
+    #[default]
+    FilledCircle,
+    /// 实心圆底 + 对比色外圈描边。
+    OutlinedCircle,
+    /// 透明空心圆环 + 同色文字。
+    HollowCircle,
+    /// 纯文字（无底圆，带高对比外描边）。
+    TextOnly,
+    /// 圆角方形实心底 + 自动反白文字。
+    RoundedSquare,
+}
+
+impl BadgeStyle {
+    pub const ALL: [BadgeStyle; 5] = [
+        BadgeStyle::FilledCircle,
+        BadgeStyle::OutlinedCircle,
+        BadgeStyle::HollowCircle,
+        BadgeStyle::TextOnly,
+        BadgeStyle::RoundedSquare,
+    ];
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BadgeStyle::FilledCircle => "实心圆",
+            BadgeStyle::OutlinedCircle => "描边圆",
+            BadgeStyle::HollowCircle => "空心圆",
+            BadgeStyle::TextOnly => "纯文字",
+            BadgeStyle::RoundedSquare => "圆角方",
+        }
+    }
+}
+
+/// 序号格式（5 种序列）：阿拉伯数字 / 大写字母 / 小写字母 / 罗马数字 / 中文数字。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SerialFormat {
+    #[default]
+    Arabic,
+    UpperAlpha,
+    LowerAlpha,
+    Roman,
+    Chinese,
+}
+
+impl SerialFormat {
+    pub const ALL: [SerialFormat; 5] = [
+        SerialFormat::Arabic,
+        SerialFormat::UpperAlpha,
+        SerialFormat::LowerAlpha,
+        SerialFormat::Roman,
+        SerialFormat::Chinese,
+    ];
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SerialFormat::Arabic => "1 2 3",
+            SerialFormat::UpperAlpha => "A B C",
+            SerialFormat::LowerAlpha => "a b c",
+            SerialFormat::Roman => "I II III",
+            SerialFormat::Chinese => "一 二 三",
+        }
+    }
+
+    /// 把从 1 开始的正整数格式化为当前序列文本。
+    pub fn format(self, n: u32) -> String {
+        let n = n.max(1);
+        match self {
+            SerialFormat::Arabic => n.to_string(),
+            SerialFormat::UpperAlpha => format_alpha(n, b'A'),
+            SerialFormat::LowerAlpha => format_alpha(n, b'a'),
+            SerialFormat::Roman => format_roman(n),
+            SerialFormat::Chinese => format_chinese(n),
+        }
+    }
+}
+
+fn format_alpha(mut n: u32, base: u8) -> String {
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        chars.push((base + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn format_roman(mut n: u32) -> String {
+    if n > 3999 {
+        return n.to_string();
+    }
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for (val, sym) in TABLE {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    out
+}
+
+fn format_chinese(n: u32) -> String {
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    if n < 10 {
+        return DIGITS[n as usize].to_string();
+    }
+    if n < 20 {
+        let rem = n % 10;
+        return if rem == 0 {
+            "十".to_string()
+        } else {
+            format!("十{}", DIGITS[rem as usize])
+        };
+    }
+    if n < 100 {
+        let tens = n / 10;
+        let rem = n % 10;
+        return if rem == 0 {
+            format!("{}十", DIGITS[tens as usize])
+        } else {
+            format!("{}十{}", DIGITS[tens as usize], DIGITS[rem as usize])
+        };
+    }
+    if n < 1000 {
+        let hundreds = n / 100;
+        let rem = n % 100;
+        if rem == 0 {
+            return format!("{}百", DIGITS[hundreds as usize]);
+        }
+        let tens = rem / 10;
+        let ones = rem % 10;
+        let mut s = format!("{}百", DIGITS[hundreds as usize]);
+        if tens == 0 {
+            s.push('零');
+            s.push(DIGITS[ones as usize]);
+        } else {
+            s.push(DIGITS[tens as usize]);
+            s.push('十');
+            if ones > 0 {
+                s.push(DIGITS[ones as usize]);
+            }
+        }
+        return s;
+    }
+    n.to_string()
+}
+
+/// 徽标形态：工具栏下拉与配置记忆用，不带具体编号。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BadgeMark {
@@ -119,7 +293,7 @@ impl Badge {
         }
     }
 
-    /// 双击符号徽标时的下一个内容（EDT-20）：✓ ⇄ ×。
+    /// 双击符号徽标时的下一个内容：✓ ⇄ ×。
     /// 编号不参与切换（返回 `None`）——编号是任意值，双击走编号编辑。
     pub fn toggled(self) -> Option<Self> {
         match self {
@@ -138,7 +312,7 @@ impl Badge {
         }
     }
 
-    /// 编辑框可接受的字符（EDT-20）：数字（编号）、`v` / `x` 与勾叉字符。
+    /// 编辑框可接受的字符：数字（编号）、`v` / `x` 与勾叉字符。
     /// 输入层过滤与 `parse_edit` 的映射**共用这份定义**，否则会出现「打得进去但解析不了」。
     pub fn accepts_char(c: char) -> bool {
         c.is_ascii_digit() || matches!(c, 'v' | 'V' | 'x' | 'X' | '√' | '✓' | '×' | '✕')
@@ -177,7 +351,7 @@ impl Badge {
     }
 }
 
-/// 下一个编号（EDT-12）：取已有编号里的最大值 +1，删除 / 撤销中间的不重排。
+/// 下一个编号：取已有编号里的最大值 +1，删除 / 撤销中间的不重排。
 /// 对勾 / 叉号不参与，因此混用时编号仍连续。
 pub fn next_number(objects: &[Object]) -> u32 {
     objects
@@ -205,12 +379,49 @@ mod tests {
                 mark,
                 font_size: 20.0,
                 radius: 14.0,
+                style: BadgeStyle::FilledCircle,
+                format: SerialFormat::Arabic,
             },
             style: Style::new([255, 0, 0, 255], 3.0),
         }
     }
 
-    /// EDT-20：对勾 / 叉号不参与编号，混着放也不会让 1、2、3 跳号。
+    #[test]
+    fn serial_formats_produce_expected_labels() {
+        assert_eq!(SerialFormat::Arabic.format(1), "1");
+        assert_eq!(SerialFormat::Arabic.format(12), "12");
+        assert_eq!(SerialFormat::UpperAlpha.format(1), "A");
+        assert_eq!(SerialFormat::UpperAlpha.format(26), "Z");
+        assert_eq!(SerialFormat::UpperAlpha.format(27), "AA");
+        assert_eq!(SerialFormat::LowerAlpha.format(1), "a");
+        assert_eq!(SerialFormat::LowerAlpha.format(3), "c");
+        assert_eq!(SerialFormat::Roman.format(1), "I");
+        assert_eq!(SerialFormat::Roman.format(4), "IV");
+        assert_eq!(SerialFormat::Roman.format(9), "IX");
+        assert_eq!(SerialFormat::Roman.format(14), "XIV");
+        assert_eq!(SerialFormat::Chinese.format(1), "一");
+        assert_eq!(SerialFormat::Chinese.format(10), "十");
+        assert_eq!(SerialFormat::Chinese.format(13), "十三");
+        assert_eq!(SerialFormat::Chinese.format(25), "二十五");
+    }
+
+    #[test]
+    fn badge_style_and_serial_format_cycle() {
+        assert_eq!(BadgeStyle::ALL.len(), 5);
+        assert_eq!(SerialFormat::ALL.len(), 5);
+        let mut s = BadgeStyle::FilledCircle;
+        for _ in 0..5 {
+            s = s.next();
+        }
+        assert_eq!(s, BadgeStyle::FilledCircle);
+        let mut f = SerialFormat::Arabic;
+        for _ in 0..5 {
+            f = f.next();
+        }
+        assert_eq!(f, SerialFormat::Arabic);
+    }
+
+    /// 对勾 / 叉号不参与编号，混着放也不会让 1、2、3 跳号。
     #[test]
     fn symbols_do_not_consume_numbers() {
         let objs = vec![
@@ -225,7 +436,7 @@ mod tests {
         assert_eq!(next_number(&[]), 1);
     }
 
-    /// EDT-20：一次编辑提交的三路映射（字母不用输法）。
+    /// 一次编辑提交的三路映射（字母不用输法）。
     #[test]
     fn parse_edit_maps_three_ways() {
         let chars = |s: &str| s.chars().collect::<Vec<_>>();

@@ -1,116 +1,97 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 输出（OUT-1/2/3）：剪贴板 `CF_DIB` + `PNG` 格式、PNG/JPEG 文件保存。
-//! 编码调用方负责放到后台线程执行（OUT-2）。
-//! 快速保存（模板渲染 + 同名策略）在 `quick`（ADR 0041）。
+//! 输出：剪贴板 `CF_DIB` + `PNG` 格式、PNG/JPEG 文件保存。
+//! 编码调用方负责放到后台线程执行。
+//! 快速保存（模板渲染 + 同名策略）在 `quick`。
 
+pub(crate) mod atomic;
+pub(crate) use atomic::write_atomic;
 pub mod clipboard;
+pub mod history;
+pub mod pdf;
 pub mod quick;
 pub mod recent;
 
-// 文本剪贴板（SYS-8 / ADR 0041）实现在 `clipboard`，这里保留原有调用路径
-pub use clipboard::{copy_text_to_clipboard, read_text_from_clipboard};
+/// 标准 RFC 4648 Base64 编码，供 Markdown 图片和 MCP 响应使用。
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
-use std::mem::size_of;
+// 文本与文件剪贴板实现在 `clipboard`，这里保留原有调用路径
+#[allow(unused_imports)]
+pub use clipboard::{copy_files_to_clipboard, copy_text_to_clipboard, read_text_from_clipboard};
+
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// 运行时默认 JPEG 导出画质（与 `Config::default().jpeg_quality` 保持一致）。
+static DEFAULT_JPEG_QUALITY: AtomicU8 = AtomicU8::new(92);
+
+/// 同步配置中的 JPEG 导出画质（1..=100），供默认保存路径使用。
+pub fn set_default_jpeg_quality(quality: u8) {
+    DEFAULT_JPEG_QUALITY.store(quality.clamp(1, 100), Ordering::Release);
+}
+
+/// 读取当前运行时默认 JPEG 导出画质（1..=100）。
+pub fn default_jpeg_quality() -> u8 {
+    DEFAULT_JPEG_QUALITY.load(Ordering::Acquire).clamp(1, 100)
+}
 
 use tiny_skia::Pixmap;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_DIB;
-use windows::core::w;
-
-/// 复制到剪贴板：写入 CF_DIB（BGRA）与 "PNG" 注册格式（OUT-1）。
+/// 图片复制在准备好两种格式后才打开系统剪贴板。
 pub fn copy_to_clipboard(pixmap: &Pixmap) -> Result<(), String> {
-    let w = pixmap.width() as u32;
-    let h = pixmap.height() as u32;
-    let bgra = rgba_to_bgra(pixmap.data());
-    let png_bytes = encode_png(pixmap)?;
+    clipboard::CopyTicket::begin(false).image(pixmap, None)
+}
 
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return Err("OpenClipboard 失败".into());
-        }
-        let fail = |msg: String| {
-            let _ = CloseClipboard();
-            msg
-        };
+/// 导出编码格式（用于实时画质与文件体积估算预览）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Pdf,
+}
 
-        if EmptyClipboard().is_err() {
-            return Err(fail("EmptyClipboard 失败".into()));
-        }
-
-        // CF_DIB：BITMAPINFOHEADER + BGRA 像素。
-        // 按「自下而上」（biHeight 为正）存储：这是 GDI 与主流截图工具的统一写法。
-        // 「自上而下」（biHeight 为负）虽合法，但部分应用的 DIB 解析器按正高度推算
-        // 行序与数据量，遇到负高度会判空而拒绝粘贴（如飞书）；biSizeImage 也一并填上，
-        // 避免依赖它的解析器把像素数据算成 0 字节。
-        let stride = w as usize * 4;
-        let header_size = size_of::<BITMAPINFOHEADER>() as usize;
-        let hdib = match GlobalAlloc(GMEM_MOVEABLE, header_size + bgra.len()) {
-            Ok(h) => h,
-            Err(e) => return Err(fail(format!("GlobalAlloc CF_DIB 失败：{e}"))),
-        };
-        let ptr = GlobalLock(hdib);
-        if ptr.is_null() {
-            return Err(fail("GlobalLock CF_DIB 失败".into()));
-        }
-        let header = BITMAPINFOHEADER {
-            biSize: header_size as u32,
-            biWidth: w as i32,
-            biHeight: h as i32, // 自下而上
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: (stride * h as usize) as u32,
-            ..Default::default()
-        };
-        std::ptr::copy_nonoverlapping(&header as *const _ as *const u8, ptr as *mut u8, header_size);
-        // bgra 自顶向下排列，写入时逐行反转成自下而上。
-        let pixels = (ptr as *mut u8).add(header_size);
-        for y in 0..h as usize {
-            let src = bgra.as_ptr().add((h as usize - 1 - y) * stride);
-            std::ptr::copy_nonoverlapping(src, pixels.add(y * stride), stride);
-        }
-        let _ = GlobalUnlock(hdib);
-        if SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hdib.0))).is_err() {
-            // SetClipboardData 失败时剪贴板未接管句柄，必须自行释放
-            let _ = GlobalFree(Some(HGLOBAL(hdib.0)));
-            return Err(fail("SetClipboardData CF_DIB 失败".into()));
-        }
-
-        // PNG 格式（延迟渲染的简化：直接同步提供完整数据）。
-        let fmt = RegisterClipboardFormatW(w!("PNG"));
-        if fmt == 0 {
-            return Err(fail("RegisterClipboardFormatW(PNG) 返回 0".into()));
-        }
-        let hpng = match GlobalAlloc(GMEM_MOVEABLE, png_bytes.len()) {
-            Ok(h) => h,
-            Err(e) => return Err(fail(format!("GlobalAlloc PNG 失败：{e}"))),
-        };
-        let pptr = GlobalLock(hpng);
-        if pptr.is_null() {
-            return Err(fail("GlobalLock PNG 失败".into()));
-        }
-        std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), pptr as *mut u8, png_bytes.len());
-        let _ = GlobalUnlock(hpng);
-        if SetClipboardData(fmt, Some(HANDLE(hpng.0))).is_err() {
-            let _ = GlobalFree(Some(HGLOBAL(hpng.0)));
-            return Err(fail("SetClipboardData PNG 失败".into()));
-        }
-
-        let _ = CloseClipboard();
-        Ok(())
+/// 将像素按指定格式与质量编码为内存字节流（用于导出质量与体积实时预览）。
+#[allow(dead_code)]
+pub fn encode_bytes(pixmap: &Pixmap, fmt: ExportFormat, quality: u8) -> Result<Vec<u8>, String> {
+    match fmt {
+        ExportFormat::Png => encode_png(pixmap),
+        ExportFormat::Jpeg => encode_jpeg(pixmap, quality),
+        ExportFormat::Webp => encode_webp(pixmap),
+        ExportFormat::Pdf => pdf::encode_pdf(pixmap, quality),
     }
 }
 
-/// 保存像素为 PNG/JPEG/WebP（按扩展名决定格式，OUT-2/OUT-5）。
+/// 保存像素为 PNG/JPEG/WebP/PDF（按扩展名决定格式，JPEG 使用当前配置画质）。
 /// 扩展名缺失或不受支持时报错：对话框允许手输文件名，静默按 PNG 写出会得到
 /// 内容与扩展名不符的文件。
 pub fn save_file(pixmap: &Pixmap, path: &Path) -> Result<(), String> {
+    save_file_with_quality(pixmap, path, default_jpeg_quality())
+}
+
+/// 按显式 JPEG 画质（1..=100）保存像素为 PNG/JPEG/WebP/PDF。
+pub fn save_file_with_quality(pixmap: &Pixmap, path: &Path, jpeg_quality: u8) -> Result<(), String> {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -118,65 +99,67 @@ pub fn save_file(pixmap: &Pixmap, path: &Path) -> Result<(), String> {
         .as_deref()
     {
         Some("png") => save_png(pixmap, path),
-        Some("jpg") | Some("jpeg") => save_jpeg(pixmap, path),
+        Some("jpg") | Some("jpeg") => save_jpeg_with_quality(pixmap, path, jpeg_quality),
         Some("webp") => save_webp(pixmap, path),
+        Some("pdf") => pdf::save_pdf_with_quality(pixmap, path, jpeg_quality),
         other => Err(format!(
-            "不支持的图片格式：{}（请用 .png / .jpg / .webp）",
+            "不支持的图片格式：{}（请用 .png / .jpg / .webp / .pdf）",
             other.unwrap_or("（无扩展名）")
         )),
     }
 }
 
-/// 保存 PNG（快速压缩，OUT-2）。
+/// 保存 PNG（快速压缩）。
 pub fn save_png(pixmap: &Pixmap, path: &Path) -> Result<(), String> {
     let bytes = encode_png(pixmap)?;
-    std::fs::write(path, bytes).map_err(|e| format!("写入 {path:?} 失败：{e}"))
+    write_atomic(path, &bytes)
 }
 
-/// 保存 JPEG（质量 90，OUT-2）。
+/// 保存 JPEG（使用已同步的配置画质，默认 92）。
 pub fn save_jpeg(pixmap: &Pixmap, path: &Path) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("创建 {path:?} 失败：{e}"))?;
-    let enc = jpeg_encoder::Encoder::new(file, 90);
-    enc.encode(
-        pixmap.data(),
-        pixmap.width() as u16,
-        pixmap.height() as u16,
-        jpeg_encoder::ColorType::Rgba,
-    )
-    .map_err(|e| format!("JPEG 编码失败：{e}"))
+    save_jpeg_with_quality(pixmap, path, default_jpeg_quality())
 }
 
-/// 默认保存目录：`%USERPROFILE%\Pictures\airsnip`。
+/// 按指定质量（自动钳制到 `1..=100`）保存 JPEG 文件。
+pub fn save_jpeg_with_quality(pixmap: &Pixmap, path: &Path, quality: u8) -> Result<(), String> {
+    save_jpeg_quality(pixmap, path, quality.clamp(1, 100))
+}
+
+/// 按指定质量（1..=100）保存 JPEG 文件。
+pub fn save_jpeg_quality(pixmap: &Pixmap, path: &Path, quality: u8) -> Result<(), String> {
+    let bytes = encode_jpeg(pixmap, quality.clamp(1, 100))?;
+    write_atomic(path, &bytes)
+}
+
+/// 默认保存目录：`%USERPROFILE%\Pictures\Loupe`。
 pub fn default_save_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join("Pictures").join("airsnip")
+    PathBuf::from(home).join("Pictures").join(crate::brand::SAVE_DIR_NAME)
 }
 
-/// 生成时间戳文件名，如 `airsnip-20240101-120000.png`。
+/// 生成时间戳文件名，如 `loupe-20240101-120000.png`。
 pub fn timestamped_filename(ext: &str) -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let st = unsafe { GetLocalTime() };
     format!(
-        "airsnip-{:04}{:02}{:02}-{:02}{:02}{:02}.{ext}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        "{}-{:04}{:02}{:02}-{:02}{:02}{:02}.{ext}",
+        crate::brand::FILE_PREFIX,
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond
     )
 }
 
-/// 保存 WebP（无损 VP8L，OUT-5）：纯 Rust 编码（image-webp），无 C 依赖。
+/// 保存 WebP（无损 VP8L）：纯 Rust 编码（image-webp），无 C 依赖。
 pub fn save_webp(pixmap: &Pixmap, path: &Path) -> Result<(), String> {
-    let mut out = Vec::new();
-    image_webp::WebPEncoder::new(&mut out)
-        .encode(
-            pixmap.data(),
-            pixmap.width(),
-            pixmap.height(),
-            image_webp::ColorType::Rgba8,
-        )
-        .map_err(|e| format!("WebP 编码失败：{e}"))?;
-    std::fs::write(path, out).map_err(|e| format!("写入 {path:?} 失败：{e}"))
+    let out = encode_webp(pixmap)?;
+    write_atomic(path, &out)
 }
 
-/// 按命名模板生成基础文件名（不含扩展名，OUT-2）：
+/// 按命名模板生成基础文件名（不含扩展名）：
 /// 保存对话框用它预填文件名，扩展名由对话框按所选格式补上。
 pub fn base_name(style: crate::settings::NameStyle) -> String {
     use crate::settings::NameStyle;
@@ -191,10 +174,10 @@ pub fn base_name(style: crate::settings::NameStyle) -> String {
             let st = unsafe { GetLocalTime() };
             let (y, mo, d) = (st.wYear, st.wMonth, st.wDay);
             if let NameStyle::Date = style {
-                format!("airsnip-{y:04}{mo:02}{d:02}")
+                format!("{}-{y:04}{mo:02}{d:02}", crate::brand::FILE_PREFIX)
             } else {
                 let (h, mi, s) = (st.wHour, st.wMinute, st.wSecond);
-                format!("airsnip-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+                format!("{}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}", crate::brand::FILE_PREFIX)
             }
         }
     }
@@ -203,22 +186,81 @@ pub fn base_name(style: crate::settings::NameStyle) -> String {
 /// RGBA → BGRA（就地语义复制出新缓冲）。
 pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     bgra
 }
 
+/// 将 straight RGBA 按白底合成并转为不透明 BGRA（供 `CF_DIB` 兼容旧应用使用）。
+#[cfg(test)]
+fn rgba_to_dib_bgra_white_matte(rgba: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>().0.iter().flat_map(|p| dib_pixel(*p)).collect()
+}
+
+fn white_rgb([r, g, b, a]: [u8; 4]) -> [u8; 3] {
+    if a == 255 {
+        return [r, g, b];
+    }
+    let a = u32::from(a);
+    [r, g, b].map(|v| ((u32::from(v) * a + 255 * (255 - a) + 127) / 255) as u8)
+}
+
+fn dib_pixel(pixel: [u8; 4]) -> [u8; 4] {
+    let [r, g, b] = white_rgb(pixel);
+    [b, g, r, 255]
+}
+
+fn straight_rgba_to_white_rgb(rgba: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>().0.iter().flat_map(|p| white_rgb(*p)).collect()
+}
+
+/// 编码 JPEG（将 straight RGBA 抗锯齿合成到纯白底后按 RGB 编码）。
+fn encode_jpeg(pixmap: &Pixmap, quality: u8) -> Result<Vec<u8>, String> {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
+        return Err(format!("JPEG 尺寸越界：{w}x{h}"));
+    }
+    let rgb = straight_rgba_to_white_rgb(pixmap.data());
+    let mut out = Vec::new();
+    let enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
+    enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+    Ok(out)
+}
+
+/// 编码 WebP（无损 VP8L）。
+fn encode_webp(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    image_webp::WebPEncoder::new(&mut out)
+        .encode(
+            pixmap.data(),
+            pixmap.width(),
+            pixmap.height(),
+            image_webp::ColorType::Rgba8,
+        )
+        .map_err(|e| format!("WebP 编码失败：{e}"))?;
+    Ok(out)
+}
+
 /// 编码 PNG（快速压缩）。
-fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
+    encode_png_with_metadata(pixmap, None)
+}
+
+pub(crate) fn encode_png_with_metadata(pixmap: &Pixmap, meta: Option<(&str, String)>) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut out, pixmap.width(), pixmap.height());
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
+        if let Some((key, text)) = meta {
+            enc.add_itxt_chunk(key.to_owned(), text).map_err(|e| e.to_string())?;
+        }
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(pixmap.data()).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
     }
     Ok(out)
 }
@@ -229,7 +271,7 @@ mod tests {
 
     #[test]
     fn clipboard_roundtrip() {
-        // 与文本剪贴板用例共用一把锁（OUT-2 回归：并行时互相把 HGLOBAL 弄成悬野指针会坏堆）
+        // 与文本剪贴板用例共用一把锁（回归：并行时互相把 HGLOBAL 弄成悬野指针会坏堆）
         let _guard = clipboard::test_lock();
         let pixmap = Pixmap::new(8, 8).unwrap();
         match copy_to_clipboard(&pixmap) {
@@ -238,10 +280,10 @@ mod tests {
         }
     }
 
-    /// 文本剪贴板（SYS-8）：编码为 UTF-16 且以 NUL 结尾；写入失败只打印（
+    /// 文本剪贴板：编码为 UTF-16 且以 NUL 结尾；写入失败只打印（
     /// 剪贴板可能与其它测试/程序竞争，不在这里做强断言）。
     // 注：文本剪贴板的用例已随实现搬到 `output::clipboard`。
-    /// WebP 无损编码（OUT-5）：输出应是合法的 RIFF/WEBP 容器。
+    /// WebP 无损编码：输出应是合法的 RIFF/WEBP 容器。
     #[test]
     fn webp_encode_produces_riff_container() {
         let mut pixmap = Pixmap::new(16, 16).unwrap();
@@ -255,24 +297,24 @@ mod tests {
         assert_eq!(&out[8..12], b"WEBP");
     }
 
-    /// 命名模板（OUT-2）：三种模板格式正确，时间戳为 13 位 Unix 毫秒。
+    /// 命名模板：三种模板格式正确，时间戳为 13 位 Unix 毫秒。
     #[test]
     fn base_name_matches_templates() {
         use crate::settings::NameStyle;
         let dt = base_name(NameStyle::DateTime);
-        assert!(dt.starts_with("airsnip-"), "{dt}");
-        assert_eq!(dt.len(), "airsnip-20241231-235959".len(), "{dt}");
+        assert!(dt.starts_with("loupe-"), "{dt}");
+        assert_eq!(dt.len(), "loupe-20241231-235959".len(), "{dt}");
         // Unix 毫秒：纯数字、13 位（当前纪元）、且单调递增
         let ts = base_name(NameStyle::Timestamp);
         assert!(ts.chars().all(|c| c.is_ascii_digit()), "时间戳应为纯数字：{ts}");
         assert_eq!(ts.len(), 13, "时间戳应为 13 位毫秒：{ts}");
         assert!(base_name(NameStyle::Timestamp) >= ts, "时间戳不应倒退");
         let d = base_name(NameStyle::Date);
-        assert!(d.starts_with("airsnip-"), "{d}");
-        assert_eq!(d.len(), "airsnip-20241231".len(), "{d}");
+        assert!(d.starts_with("loupe-"), "{d}");
+        assert_eq!(d.len(), "loupe-20241231".len(), "{d}");
     }
 
-    /// save_file 只接受三种扩展名：其余报错，避免内容与扩展名不符（OUT-2）。
+    /// save_file 只接受四种扩展名：其余报错，避免内容与扩展名不符。
     #[test]
     fn save_file_dispatches_by_extension() {
         let pixmap = Pixmap::new(4, 4).unwrap();
@@ -280,11 +322,112 @@ mod tests {
         for bad in ["t.bmp", "t", "t.gif"] {
             assert!(save_file(&pixmap, &dir.join(bad)).is_err(), "{bad} 应被拒绝");
         }
-        for name in ["out.png", "out.jpg", "out.webp"] {
-            let path = dir.join(format!("airsnip-test-{name}"));
+        for name in ["out.png", "out.jpg", "out.webp", "out.pdf"] {
+            let path = dir.join(format!("loupe-test-{name}"));
             let r = save_file(&pixmap, &path);
             assert!(r.is_ok(), "{name} 应写入成功：{r:?}");
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// encode_bytes 覆盖 PNG/JPEG/WebP/PDF 四种格式，且 JPEG 质量调节直接影响输出体积。
+    #[test]
+    fn encode_bytes_supports_all_formats_and_quality() {
+        let mut pm = Pixmap::new(64, 64).unwrap();
+        let data = pm.data_mut();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let off = ((y * 64 + x) * 4) as usize;
+                data[off] = ((x * 7 + y * 3) % 256) as u8;
+                data[off + 1] = (((x * 5) ^ (y * 11)) % 256) as u8;
+                data[off + 2] = ((y * 13 + x) % 256) as u8;
+                data[off + 3] = 255;
+            }
+        }
+
+        let png = encode_bytes(&pm, ExportFormat::Png, 90).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let jpg_lo = encode_bytes(&pm, ExportFormat::Jpeg, 30).unwrap();
+        let jpg_hi = encode_bytes(&pm, ExportFormat::Jpeg, 95).unwrap();
+        assert!(jpg_lo.starts_with(&[0xFF, 0xD8]));
+        assert!(jpg_hi.starts_with(&[0xFF, 0xD8]));
+        assert!(
+            jpg_lo.len() < jpg_hi.len(),
+            "低质量 JPEG 体积应小于高质量：lo={} hi={}",
+            jpg_lo.len(),
+            jpg_hi.len()
+        );
+
+        let webp = encode_bytes(&pm, ExportFormat::Webp, 90).unwrap();
+        assert_eq!(&webp[0..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+
+        let pdf = encode_bytes(&pm, ExportFormat::Pdf, 85).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    }
+
+    /// `save_jpeg_with_quality` 质量 40 与 95 均写出合法 JPEG 且体积明显区分；越界值安全钳制。
+    #[test]
+    fn save_jpeg_with_quality_distinguishes_40_and_95() {
+        let mut pm = Pixmap::new(96, 96).unwrap();
+        let data = pm.data_mut();
+        for y in 0..96u32 {
+            for x in 0..96u32 {
+                let off = ((y * 96 + x) * 4) as usize;
+                data[off] = ((x * 13 + y * 5) % 256) as u8;
+                data[off + 1] = (((x * 17) ^ (y * 19)) % 256) as u8;
+                data[off + 2] = ((y * 23 + x * 3) % 256) as u8;
+                data[off + 3] = 255;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("loupe-jpeg-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p40 = dir.join("q40.jpg");
+        let p95 = dir.join("q95.jpg");
+        let p_clamp_lo = dir.join("q0.jpg");
+        let p_clamp_hi = dir.join("q200.jpg");
+
+        save_jpeg_with_quality(&pm, &p40, 40).expect("q=40 应保存成功");
+        save_jpeg_with_quality(&pm, &p95, 95).expect("q=95 应保存成功");
+        save_file_with_quality(&pm, &p_clamp_lo, 0).expect("q=0 应钳制到 1 并保存成功");
+        save_file_with_quality(&pm, &p_clamp_hi, 200).expect("q=200 应钳制到 100 并保存成功");
+
+        let b40 = std::fs::read(&p40).unwrap();
+        let b95 = std::fs::read(&p95).unwrap();
+        let blo = std::fs::read(&p_clamp_lo).unwrap();
+        let bhi = std::fs::read(&p_clamp_hi).unwrap();
+        for bytes in [&b40, &b95, &blo, &bhi] {
+            assert!(bytes.starts_with(&[0xFF, 0xD8]), "JPEG 应以 SOI 开头");
+            assert!(bytes.ends_with(&[0xFF, 0xD9]), "JPEG 应以 EOI 结尾");
+        }
+        assert!(
+            b40.len() < b95.len(),
+            "q=40 体积应显著小于 q=95：q40={} q95={}",
+            b40.len(),
+            b95.len()
+        );
+        assert!(blo.len() < bhi.len(), "钳制后的最小/最大质量应拉开体积差距");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn straight_rgba_white_matte_blends_aa_edges_without_blowout() {
+        let rgba = [
+            200, 100, 50, 255, // 全不透明
+            0, 0, 0, 0, // 全透明
+            200, 0, 0, 128, // 50% 直通红
+        ];
+        let rgb = straight_rgba_to_white_rgb(&rgba);
+        assert_eq!(&rgb[0..3], &[200, 100, 50]);
+        assert_eq!(&rgb[3..6], &[255, 255, 255]);
+        // 正确混合：(200*128 + 255*127 + 127) / 255 = 227，而非错误的 200+127=255
+        assert_eq!(&rgb[6..9], &[227, 127, 127]);
+
+        let dib = rgba_to_dib_bgra_white_matte(&rgba);
+        assert_eq!(&dib[0..4], &[50, 100, 200, 255]);
+        assert_eq!(&dib[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&dib[8..12], &[127, 127, 227, 255]);
     }
 }

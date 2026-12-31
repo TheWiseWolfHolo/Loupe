@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 自动更新（SYS-7 / 看板 #59）：启动静默检查 → 加速线路下载 → 验签 + 校验和 →
+//! 自动更新：启动静默检查 → 加速线路下载 → 验签 + 校验和 →
 //! 独立更新器替换 exe 并重启。
 //!
 //! 模块分工：`manifest` 清单与验签、`version` 版本比较、`endpoints` 镜像候选、
@@ -14,6 +14,7 @@ pub mod http;
 pub mod install;
 pub mod manifest;
 pub mod notify;
+pub mod post;
 pub mod state;
 pub mod version;
 
@@ -45,7 +46,7 @@ pub fn take_pending() -> Option<Update> {
     pending().lock().ok().and_then(|mut g| g.take())
 }
 
-/// 一键更新（SYS-7）：下载 → 校验 → 启动替换脚本。
+/// 一键更新：下载 → 校验 → 启动替换脚本。
 /// 调用方负责在返回 Ok 后让主进程退出（脚本会等待本进程结束）。
 pub fn download_and_install(u: &Update) -> Result<(), String> {
     if state::is_busy() {
@@ -56,27 +57,34 @@ pub fn download_and_install(u: &Update) -> Result<(), String> {
         version: version.clone(),
         percent: 0,
     });
+    notify::wake_ui();
     // 下载在当前线程（后台线程）完成：进度通过 `state` 回传界面
     let result = install::download(&u.version, &u.manifest.url, &u.manifest.sha256);
     let new_exe = match result {
         Ok(p) => p,
         Err(e) => {
             state::set(state::Phase::Failed(e.clone()));
+            notify::wake_ui();
             return Err(e);
         }
     };
     state::set(state::Phase::Installing {
         version: version.clone(),
     });
+    notify::wake_ui();
     let target = match install::current_exe() {
         Ok(t) => t,
         Err(e) => {
             state::set(state::Phase::Failed(e.clone()));
+            notify::wake_ui();
             return Err(e);
         }
     };
-    if let Err(e) = install::spawn_replacer(&new_exe, &target) {
+    // 释放可能占用当前 loupe.exe 句柄的离线 OCR 子进程，再启动同盘原子更新器
+    crate::ocr::worker::shutdown();
+    if let Err(e) = install::spawn_replacer(&new_exe, &target, &u.manifest.sha256) {
         state::set(state::Phase::Failed(e.clone()));
+        notify::wake_ui();
         return Err(e);
     }
     Ok(())

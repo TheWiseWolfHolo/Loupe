@@ -1,35 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 快速保存成功的轻提示（OUT-2 / ADR 0041）：覆盖层内自绘一条非模态提示，
-//! 显示刚写出的文件名，**点击它 = 在资源管理器里定位该文件**；到点自动收尾。
-//!
+//! 非阻塞提示。
 //! 与取消二次确认（`cancel_hint`）同族：屏幕显示层、不进导出烘焙、不抢焦点。
 //! 位置优先贴**选区下方**居中，下方塞不下翻到上方，最后钳回屏幕内。
 
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{PathBuilder, Pixmap, Transform};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::Overlay;
 use super::geometry::{SelRect, expand_rect};
-use super::shape::rounded_rect;
+use super::shape::paint_of;
 use super::ui::Ui;
 use crate::editor::Point;
+use crate::render::glass::{GlassStyle, render_glass_surface};
 use crate::render::text::{self as dwrite, FontSpec};
+use crate::theme::Palette;
 
-/// 提示定时器 ID（**必须与其它用途全不同**，否则一个用途的定时器会被另一个抢走：
-/// tip 2 / cancel_hint 3 / fade 4 / 候选框动画 5）。
-/// ADR 0041 曾把它写成 5，结果吸附动画一触发就把覆盖层当成「提示到点」关掉了。
-pub(super) const TIMER_ID: usize = 6;
-/// 提示停留时长（毫秒）：到点即收起并结束本次截图。
-pub(super) const SHOW_MS: u64 = 2000;
+/// 非阻塞轻提示定时器 ID（不阻断交互，不关闭覆盖层，到点自动隐藏）。
+pub(super) const NOTICE_TIMER_ID: usize = 21;
+/// 非阻塞轻提示停留时长（毫秒）。
+const NOTICE_SHOW_MS: u32 = 1600;
 
-/// 深色不透明底 + 白字：在任意截图内容上都清晰，不随主题变化。
-const BG: [u8; 4] = [32, 32, 32, 238];
-const FG: [u8; 4] = [255, 255, 255, 255];
-const BORDER: [u8; 4] = [26, 115, 232, 200];
-const RADIUS_BASE: f32 = 8.0;
+const RADIUS_BASE: f32 = 10.0;
 const PAD_X_BASE: f32 = 14.0;
 const PAD_Y_BASE: f32 = 8.0;
-const FONT_BASE: f32 = 14.0;
+const FONT_BASE: f32 = 13.5;
+const DOT_SPACE_BASE: f32 = 14.0;
 /// 与选区之间的间距（基准像素）。
 const GAP_BASE: f32 = 8.0;
 /// 离屏幕边缘的最小留白。
@@ -42,14 +37,9 @@ pub(super) struct Toast {
 }
 
 impl Overlay {
-    /// 弹出「已保存」提示并启动一次性定时器（到点由 `on_toast_timer` 收尾）。
-    pub(super) fn show_saved_toast(&mut self, path: &std::path::Path) {
-        self.clear_toast();
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let text = format!("已保存 {name} · 点击定位文件");
+    /// 弹出非阻塞轻提示（如导出成功 / 吸色 / 历史切换 / 美化开关）：不截断交互，到点自动隐藏。
+    pub(super) fn show_notice_toast(&mut self, msg: &str) {
+        let old = self.notice_toast.take().map(|t| expand_rect(t.rect, 2));
         let (vw, vh) = (self.display.width() as i32, self.display.height() as i32);
         let anchor = self.selection.unwrap_or(SelRect {
             x: 0,
@@ -57,51 +47,37 @@ impl Overlay {
             w: vw,
             h: 0,
         });
-        let rect = toast_rect(&text, anchor, vw, vh, self.ui);
-        self.quick.toast = Some(Toast { rect, text });
-        // 同 ID 再次 SetTimer 会替换旧定时器（MSDN），无需先 Kill
+        let rect = toast_rect(msg, anchor, vw, vh, self.ui);
+        self.notice_toast = Some(Toast {
+            rect,
+            text: msg.to_string(),
+        });
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_ID, SHOW_MS as u32, None);
+            let _ = SetTimer(Some(self.hwnd), NOTICE_TIMER_ID, NOTICE_SHOW_MS, None);
         }
-        self.repaint(expand_rect(rect, 2));
+        let dirty = super::geometry::union_rect(old, Some(expand_rect(rect, 2))).unwrap_or(expand_rect(rect, 2));
+        self.repaint(dirty);
     }
 
-    /// 提示到时：收起提示并结束本次截图（保存已成功，覆盖层没有继续留着的目的）。
-    pub(super) fn on_toast_timer(&mut self) {
+    /// 非阻塞轻提示到点自动收起。
+    pub(super) fn on_notice_toast_timer(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), NOTICE_TIMER_ID);
         }
-        self.cancelled = false;
-        self.finish_quick(false);
-    }
-
-    /// 收起提示并重绘其所在区域。
-    pub(super) fn clear_toast(&mut self) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_ID);
+        if self.series.size_input.is_some() {
+            return;
         }
-        if let Some(t) = self.quick.toast.take() {
+        if let Some(t) = self.notice_toast.take() {
             self.repaint(expand_rect(t.rect, 2));
         }
-    }
-
-    /// 提示是否仍可见（可见期间交互只认「收尾」）。
-    pub(super) fn toast_visible(&self) -> bool {
-        self.quick.toast.is_some()
-    }
-
-    /// 左键是否点在提示上（点提示 = 定位文件）。
-    pub(super) fn toast_hit(&self, x: i32, y: i32) -> bool {
-        matches!(&self.quick.toast, Some(t)
-            if x >= t.rect.x && x < t.rect.x + t.rect.w && y >= t.rect.y && y < t.rect.y + t.rect.h)
     }
 }
 
 /// 提示矩形：选区下方居中 → 塞不下翻上方 → 钳回屏幕内（纯函数，便于单测）。
 pub(super) fn toast_rect(text: &str, anchor: SelRect, vw: i32, vh: i32, ui: Ui) -> SelRect {
-    let spec = FontSpec::new(ui.f(FONT_BASE));
+    let spec = FontSpec::ui(ui.f(FONT_BASE));
     let (tw, th) = dwrite::measure(text, &spec);
-    let w = (tw + ui.f(PAD_X_BASE) * 2.0).ceil() as i32;
+    let w = (tw + ui.f(PAD_X_BASE) * 2.0 + ui.f(DOT_SPACE_BASE)).ceil() as i32;
     let h = (th + ui.f(PAD_Y_BASE) * 2.0).ceil() as i32;
     let gap = ui.px(GAP_BASE);
     let margin = ui.px(MARGIN_BASE);
@@ -124,14 +100,50 @@ pub(super) fn toast_rect(text: &str, anchor: SelRect, vw: i32, vh: i32, ui: Ui) 
     }
 }
 
-/// 绘制提示（屏幕显示层，不进导出烘焙）。
-pub(super) fn draw(pixmap: &mut Pixmap, toast: &Toast, ui: Ui) {
-    rounded_rect(pixmap, toast.rect, ui.f(RADIUS_BASE), BG, Some(BORDER));
-    let spec = FontSpec::new(ui.f(FONT_BASE));
-    let (tw, th) = dwrite::measure(&toast.text, &spec);
-    let x = toast.rect.x as f32 + (toast.rect.w as f32 - tw) / 2.0;
+/// 绘制液态玻璃非阻塞提示（屏幕显示层，不进导出烘焙）：无色光学水晶胶囊 + 发光矿物翠玉圆点。
+pub(super) fn draw(pixmap: &mut Pixmap, toast: &Toast, p: &Palette, ui: Ui) {
+    let dark = p.bg[0] < 128;
+    let rad = (toast.rect.h as f32 * 0.48).min(ui.f(RADIUS_BASE * 1.8));
+    render_glass_surface(pixmap, toast.rect, rad, dark, ui.scale(), GlassStyle::FloatingBar);
+    let dot_r = ui.f(3.0);
+    let cx = toast.rect.x as f32 + ui.f(PAD_X_BASE) + dot_r;
+    let cy = toast.rect.y as f32 + toast.rect.h as f32 / 2.0;
+    // 柔光外晕
+    let mut halo_pb = PathBuilder::new();
+    halo_pb.push_circle(cx, cy, dot_r * 1.9);
+    if let Some(path) = halo_pb.finish() {
+        let halo = [p.success[0], p.success[1], p.success[2], 52];
+        pixmap.fill_path(
+            &path,
+            &paint_of(halo),
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, dot_r);
+    if let Some(path) = pb.finish() {
+        pixmap.fill_path(
+            &path,
+            &paint_of(p.success),
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let spec = FontSpec::ui(ui.f(FONT_BASE));
+    let (_, th) = dwrite::measure(&toast.text, &spec);
+    let x = cx + dot_r + ui.f(8.0);
     let y = toast.rect.y as f32 + (toast.rect.h as f32 - th) / 2.0;
-    dwrite::draw(pixmap, Point::new(x, y), &toast.text, &spec, FG, Transform::identity());
+    dwrite::draw(
+        pixmap,
+        Point::new(x, y),
+        &toast.text,
+        &spec,
+        p.text,
+        Transform::identity(),
+    );
 }
 
 #[cfg(test)]
@@ -183,7 +195,7 @@ mod tests {
         }
     }
 
-    /// 高 DPI 下提示同步放大（CAP-5）。
+    /// 高 DPI 下提示同步放大。
     #[test]
     fn toast_scales_with_dpi() {
         let anchor = sel(100, 100, 800, 600);

@@ -1,4 +1,4 @@
-# cargo-deny 配置（PRD §9）：依赖许可证、安全公告与来源检查。
+# cargo-deny 配置：依赖许可证、安全公告与来源检查。
 # 运行：cargo deny check
 # 许可白名单与 THIRD-PARTY.md 的分组保持一致；新增依赖若不在白名单内会直接报错。
 
@@ -12,7 +12,7 @@ yanked = "warn"
 
 [licenses]
 version = 2
-# 全部为宽松许可，与 GPL-3.0-only 兼容（PRD §9）
+# 宽松许可与 GPL-3.0-only 兼容。
 allow = [
     "MIT",
     "Apache-2.0",
@@ -27,6 +27,11 @@ allow = [
     "GPL-3.0-only",
 ]
 confidence-threshold = 0.9
+# THIRD-PARTY.md 已列出这两项依赖的 ISC 许可。
+exceptions = [
+    { crate = "libloading@0.9.1", allow = ["ISC"] },
+    { crate = "rqrr@0.11.0", allow = ["ISC"] },
+]
 
 [bans]
 # 同一 crate 多版本共存允许（windows-rs 生态常见），wildcard 版本禁止

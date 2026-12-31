@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 检查更新（SYS-7）：按镜像顺序取 `latest.json` → 验签 → 比版本。
+//! 检查更新：按镜像顺序取 `latest.json` → 验签 → 比版本。
 //!
 //! 在后台线程跑（网络 I/O 不能碰主消息循环），结果写入 `state`。
 
@@ -51,8 +51,17 @@ pub fn check(skipped: Option<&str>) -> Result<Checked, String> {
 
 /// 取并解析清单（不做验签，由调用方统一处理）。
 fn fetch_manifest(url: &str) -> Result<Manifest, String> {
-    let bytes = http::get_bytes(url)?;
+    let bytes = http::get_bytes(url).map_err(friendly_manifest_error)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("清单格式非法：{e}"))
+}
+
+/// 将底层 HTTP 状态码错误整理为面向用户的可读提示。
+fn friendly_manifest_error(err: String) -> String {
+    if err.contains("HTTP 404") {
+        "暂未发布更新，请前往 GitHub Releases 查看".into()
+    } else {
+        err
+    }
 }
 
 /// 后台检查并在结束后写回全局状态；发现新版本时回调 `on_found`（用于弹托盘提示）。
@@ -104,15 +113,31 @@ mod tests {
     /// 清单解析：缺少必填字段应报错，多余字段应忽略（向前兼容）。
     #[test]
     fn manifest_json_shape() {
-        let ok = r#"{"version":"0.7.0","url":"https://github.com/x/y.exe","sha256":"ab","signature":"cd","extra":1}"#;
+        let ok = r#"{"version":"0.7.0","url":"https://github.com/x/y.exe","sha256":"ab","signature":"cd","signature_mldsa65":"ef","extra":1}"#;
         let m: Manifest = serde_json::from_str(ok).expect("应能解析");
         assert_eq!(m.version, "0.7.0");
         assert_eq!(m.notes, "", "可选字段缺省为空串");
 
+        let missing_pq = r#"{"version":"0.7.0","url":"https://github.com/x/y.exe","sha256":"ab","signature":"cd"}"#;
+        assert!(
+            serde_json::from_str::<Manifest>(missing_pq).is_err(),
+            "缺少 signature_mldsa65 应报错"
+        );
+
         let bad = r#"{"version":"0.7.0"}"#;
         assert!(
             serde_json::from_str::<Manifest>(bad).is_err(),
-            "缺 url/sha256/signature 应报错"
+            "缺 url/sha256/signature/signature_mldsa65 应报错"
         );
+    }
+
+    #[test]
+    fn http_404_maps_to_friendly_message() {
+        let msg = friendly_manifest_error("github.com 返回 HTTP 404".into());
+        assert!(msg.contains("GitHub Releases"), "404 应提示前往 GitHub Releases：{msg}");
+        assert!(!msg.contains("404"), "不应暴露原始 HTTP 状态码：{msg}");
+
+        let other = friendly_manifest_error("github.com 返回 HTTP 502".into());
+        assert_eq!(other, "github.com 返回 HTTP 502");
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 区域抓帧（LNG-2/3，issue #128）：长截图逐帧采集视口。
+//! 区域抓帧：长截图逐帧采集视口。
 //!
 //! HDR 输出走**复用**的抓帧会话（`hdr::HdrRegionSession`），纯 SDR 走每帧 BitBlt。
 //! 复用是为了避免 HDR 下每帧重建 DXGI —— 那会在 NVIDIA 驱动上累积内存泄漏。
@@ -45,6 +45,10 @@ pub struct RegionCapture {
 }
 
 impl RegionCapture {
+    pub(crate) fn uses_hdr(&self) -> bool {
+        self.hdr.is_some()
+    }
+
     /// 建立区域抓帧器。HDR 会话建立失败时返回 `Err`（长截图会取消并提示）。
     pub fn new(x: i32, y: i32, w: u32, h: u32) -> Result<Self, String> {
         Self::with_backends(

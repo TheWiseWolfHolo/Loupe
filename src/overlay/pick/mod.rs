@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 命中测试与选中状态（EDT-3/EDT-7）：选区八向手柄、已有对象、曲线控制柄、
+//! 命中测试与选中状态：选区八向手柄、已有对象、曲线控制柄、
 //! 选中对象的包围框边缘。控制柄位置即曲线控制点 P1/P2（直线箭头时落在 1/3、2/3 处）。
 //!
-//! 「整块命中」与「按下目标」是两件事（ADR 0023）：`hit_object` 只用于对象级操作，
+//! 「整块命中」与「按下目标」是两件事：`hit_object` 只用于对象级操作，
 //! 左键按下走 `pick_target`，它把命中结果分流为「绘制」或「移动 / 缩放」。
 //! 滚轮与属性调整在 `wheel`。
 
@@ -18,14 +18,11 @@ pub(in crate::overlay) use draw::{dashed_line, draw_curve_handles};
 
 /// 曲线控制柄半径基准值（含描边，需 ≤ 对象包围盒的余量）。
 pub(in crate::overlay) const CTRL_RADIUS_BASE: f32 = 4.5;
-pub(in crate::overlay) const ACCENT: u8 = 26; // 主题蓝
-pub(in crate::overlay) const ACCENT_G: u8 = 115;
-pub(in crate::overlay) const ACCENT_B: u8 = 232;
 
-/// 选区内按下时的分流（ADR 0023 §1 / ADR 0036）：模式决定「画还是拖」，命中决定拖什么。
+/// 选区内按下时的分流：模式决定「画还是拖」，命中决定拖什么。
 ///
 /// - 移动态（没有待用工具）：命中对象 → 移该对象，空白 → 平移选区；
-/// - 绘制态：`Ctrl` / 选中对象框边 → 移该对象（ADR 0023 §2），其余命中对象内部 → 绘制，
+/// - 绘制态：`Ctrl` / 选中对象框边 → 移该对象，其余命中对象内部 → 绘制，
 ///   空白 → 绘制。
 ///
 /// 抽成纯函数是为了可测：`Overlay` 需要整屏抓图才能构造，`pick_target` 本身进不了单测。
@@ -65,7 +62,7 @@ pub(super) enum Handle {
     Move,
 }
 
-/// 八向手柄/移动命中（CAP-2）。
+/// 八向手柄/移动命中。
 pub(super) fn hit_handle(sel: SelRect, x: i32, y: i32, ui: Ui) -> Option<Handle> {
     let pick = pick_radius(ui);
     let (x0, y0, x1, y1) = (sel.x, sel.y, sel.x + sel.w, sel.y + sel.h);
@@ -88,7 +85,7 @@ pub(super) fn hit_handle(sel: SelRect, x: i32, y: i32, ui: Ui) -> Option<Handle>
     None
 }
 
-/// 左键按下的命中目标（ADR 0023）：决定这次按下是「绘制」还是「移动 / 缩放」，
+/// 左键按下的命中目标：决定这次按下是「绘制」还是「移动 / 缩放」，
 /// 也是光标形状的唯一依据（两者必须一致，否则「看到的光标 ≠ 按下会发生的事」）。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum PickTarget {
@@ -100,7 +97,7 @@ pub(super) enum PickTarget {
     CurveCtrl(usize),
     /// 选区八向手柄 → 缩放选区。
     SelHandle(Handle),
-    /// 平移整个选区：按住空格拖，或移动态下直接拖选区内空白（ADR 0036）。
+    /// 平移整个选区：按住空格拖，或移动态下直接拖选区内空白。
     MoveSelection,
     /// 对象本体（Ctrl 按下，或命中选中对象的包围框边缘）→ 移动该对象。
     ObjBody(usize),
@@ -110,11 +107,14 @@ pub(super) enum PickTarget {
     InsideEmpty,
 }
 
-/// 包围框边缘环带命中（ADR 0023 §2）：`frame_of` 外扩 / 内缩 `pick_radius` 的框线，
+/// 包围框边缘环带命中：`frame_of` 外扩 / 内缩 `pick_radius` 的框线，
 /// 宽或高 ≤ 2×`pick_radius` 时退化整块（否则极小对象抓不到边、无法拖动）。
 /// 箭头与直线不画包围框（只有两端点手柄），故不参与。
 pub(in crate::overlay) fn hit_frame_edge(obj: &Object, x: i32, y: i32, ui: Ui) -> bool {
-    if matches!(obj.kind, Kind::Arrow { .. } | Kind::Line { .. }) {
+    if matches!(
+        obj.kind,
+        Kind::Arrow { .. } | Kind::Line { .. } | Kind::Watermark { .. }
+    ) {
         return false;
     }
     let f = objedit::frame_of(obj);
@@ -138,25 +138,35 @@ pub(in crate::overlay) fn hit_frame_edge(obj: &Object, x: i32, y: i32, ui: Ui) -
     !inner.contains(x, y)
 }
 
-/// 误触判定：长宽均不足 2px 的对象丢弃（EDT-1/EDT-2）。
+/// 误触判定：长宽均不足 2px 的对象丢弃。
 pub(super) fn is_degenerate(obj: &Object) -> bool {
     match &obj.kind {
         Kind::Rect { a, b, .. } => (a.x - b.x).abs() < 2.0 && (a.y - b.y).abs() < 2.0,
         Kind::Arrow { from, to, .. } => (from.x - to.x).abs() < 2.0 && (from.y - to.y).abs() < 2.0,
         // 区域类（高亮/模糊）：过小视为误触
         Kind::Highlight { a, b, .. } => (a.x - b.x).abs() < 2.0 && (a.y - b.y).abs() < 2.0,
+        Kind::HighlightBrush { pts, .. } => pts.is_empty(),
         Kind::Blur { a, b, .. } => (a.x - b.x).abs() < 2.0 && (a.y - b.y).abs() < 2.0,
         Kind::Glow { a, b, .. } => (a.x - b.x).abs() < 2.0 && (a.y - b.y).abs() < 2.0,
-        // 文本：空文本在提交时已拦截，进入文档的均为有效对象
-        Kind::Text { .. } => false,
-        // 序号标记（EDT-12）：只点一下不拖也是有效对象（只有徽标、无引线）
+        // 文本 / 水印：有效对象
+        Kind::Text { .. } | Kind::Watermark { .. } => false,
+        // 序号标记：只点一下不拖也是有效对象（只有徽标、无引线）
         Kind::Number { .. } => false,
-        // EDT-13 直线：两端点过近视为误触（同箭头判据）
-        Kind::Line { from, to } => (from.x - to.x).abs() < 2.0 && (from.y - to.y).abs() < 2.0,
-        // EDT-14 椭圆：**任一轴**退化即视为误触。与矩形不同（矩形退化后仍可命中、可删），
+        // 直线：两端点过近视为误触（同箭头判据）
+        Kind::Line { from, to, .. } => (from.x - to.x).abs() < 2.0 && (from.y - to.y).abs() < 2.0,
+        // 折线：至少 2 个顶点且有长度
+        Kind::Polyline { pts, .. } => {
+            let len: f32 = pts
+                .as_slice()
+                .windows(2)
+                .map(|w| ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt())
+                .sum();
+            pts.len() < 2 || len < 2.0
+        }
+        // 椭圆：**任一轴**退化即视为误触。与矩形不同（矩形退化后仍可命中、可删），
         // 椭圆在任一轴 < 1px 时 `draw_ellipse` 不画、`hit_ellipse` 不命中，留着只能靠撤销清掉。
         Kind::Ellipse { a, b, .. } => (a.x - b.x).abs() < 2.0 || (a.y - b.y).abs() < 2.0,
-        // EDT-15 手绘：点数 < 2 或总路径长度过短视为误触
+        // 手绘：点数 < 2 或总路径长度过短视为误触
         Kind::Freehand { pts } => {
             let len: f32 = pts
                 .as_slice()
@@ -165,6 +175,10 @@ pub(super) fn is_degenerate(obj: &Object) -> bool {
                 .sum();
             pts.len() < 2 || len < 2.0
         }
+        // 自由画笔马赛克 / 模糊：单点圆斑也有效（用于点涂头像 / 小图标）
+        Kind::BlurBrush { pts, .. } => pts.is_empty(),
+        // 标注放大镜：镜头半径过小视为误触
+        Kind::Loupe { radius, .. } => *radius < 12.0,
     }
 }
 
@@ -181,7 +195,7 @@ impl super::Overlay {
         }
         let had = self.selected.is_some();
         self.selected = new;
-        // 选中文本对象时第二行才出现（EDT-4）
+        // 选中文本对象时第二行才出现
         self.refresh_toolbar();
         if (had || new.is_some())
             && let Some(sel) = self.selection
@@ -190,37 +204,45 @@ impl super::Overlay {
         }
     }
 
-    /// 命中已有对象：从上层往下找（列表顺序即 z 序，EDT-7）。
+    /// 命中已有对象：从上层往下找（列表顺序即 z 序）。
     /// 「整块命中」只服务对象级操作（双击编辑文本 / 恢复直线、滚轮调属性、单击选中）；
-    /// 左键按下时「移动还是绘制」由 `pick_target` 决定（ADR 0023）。
+    /// 左键按下时「移动还是绘制」由 `pick_target` 决定。
     pub(super) fn hit_object(&self, x: i32, y: i32) -> Option<usize> {
-        let q = Point::new(x as f32, y as f32);
+        if self.edit_scroll.is_some() && !self.selection.is_some_and(|s| s.contains(x, y)) {
+            return None;
+        }
+        let (dx, dy) = self.canvas_to_doc(x, y);
+        let q = Point::new(dx as f32, dy as f32);
         let tol = pick_radius(self.ui) as f32;
         self.doc.objects().iter().rposition(|o| o.hit(q, tol))
     }
 
-    /// 左键按下时的命中目标（ADR 0023 / ADR 0036）。
+    /// 左键按下时的命中目标。
     ///
-    /// 「画还是拖」由**模式**而非位置决定（ADR 0036）：`Move` 态下选区内按下就是移动
-    /// （对象上 = 移该对象，空白 = 平移选区），`Draw` 态才走 ADR 0023 的绘制优先。
+    /// 「画还是拖」由**模式**而非位置决定：`Move` 态下选区内按下就是移动
+    /// （对象上 = 移该对象，空白 = 平移选区），`Draw` 态才走的绘制优先。
     pub(super) fn pick_target(&self, x: i32, y: i32, ctrl: bool) -> PickTarget {
         let ui = self.ui;
-        // 1) 选中对象的控制柄（EDT-7）：可能压在选区装饰或对象描边上，最优先
+        if self.edit_scroll.is_some() && !self.selection.is_some_and(|s| s.contains(x, y)) {
+            return PickTarget::None;
+        }
+        let (dx, dy) = self.canvas_to_doc(x, y);
+        // 1) 选中对象的控制柄：可能压在选区装饰或对象描边上，最优先
         if let Some((index, handle)) = self
             .selected
             .and_then(|i| self.doc.objects().get(i).map(|o| (i, o)))
-            .and_then(|(i, o)| objedit::hit_handle(o, x, y, ui).map(|h| (i, h)))
+            .and_then(|(i, o)| objedit::hit_handle(o, dx, dy, ui).map(|h| (i, h)))
         {
             return PickTarget::ObjHandle(index, handle);
         }
-        // 2) 曲线控制柄（EDT-3）：控制点常落在自己线身上，需先于「选中对象」判定
+        // 2) 曲线控制柄：控制点常落在自己线身上，需先于「选中对象」判定
         if let Some(index) = self.hit_control(x, y) {
             return PickTarget::CurveCtrl(index);
         }
         let Some(sel) = self.selection else {
             return PickTarget::None;
         };
-        // 3) 选区八向手柄（CAP-2）；贴图编辑模式（ADR 0028）选区锁定，不提供手柄
+        // 3) 选区八向手柄；贴图编辑模式选区锁定，不提供手柄
         if !self.locked_selection
             && let Some(h) = hit_handle(sel, x, y, ui)
         {
@@ -229,18 +251,18 @@ impl super::Overlay {
         if !sel.contains(x, y) {
             return PickTarget::None;
         }
-        // 4) 空格 + 选区内：移动整个选区（CAP-2），优先于对象；锁定态禁用
+        // 4) 空格 + 选区内：移动整个选区，优先于对象；锁定态禁用
         if !self.locked_selection && super::wndproc::space_down() {
             return PickTarget::MoveSelection;
         }
         // 5)~9) 选区内按下：分流规则抽在 `inside_target`（纯函数，便于单测）
         let on_frame_edge = self
             .selected
-            .is_some_and(|i| self.doc.objects().get(i).is_some_and(|o| hit_frame_edge(o, x, y, ui)));
+            .is_some_and(|i| self.doc.objects().get(i).is_some_and(|o| hit_frame_edge(o, dx, dy, ui)));
         inside_target(self.effective_mode(), self.hit_object(x, y), on_frame_edge, ctrl)
     }
 
-    /// 有效模式（ADR 0036 / ADR 0028）：贴图编辑模式选区锁定，移动态无意义（挪不动），
+    /// 有效模式：贴图编辑模式选区锁定，移动态无意义（挪不动），
     /// 按绘制态处理——否则「拖空白」会去平移锁定选区，写回矩形就歪了。
     fn effective_mode(&self) -> Mode {
         match self.mode {
@@ -249,15 +271,15 @@ impl super::Overlay {
         }
     }
 
-    /// 选中对象占据的像素区域。
+    /// 选中对象占据的画布像素区域（滚动模式下自动平移回可见画布坐标供局部脏区重绘）。
     pub(super) fn selected_clip(&self) -> Option<SelRect> {
         let c = crate::render::bounds_to_clip(&self.selected_object()?.bounds());
-        Some(SelRect {
+        Some(self.doc_rect_to_canvas(SelRect {
             x: c.0,
             y: c.1,
             w: c.2 - c.0,
             h: c.3 - c.1,
-        })
+        }))
     }
 }
 
@@ -278,7 +300,7 @@ mod tests {
         }
     }
 
-    /// 大矩形：框边环带命中、内部不命中（内部要留给绘制，ADR 0023）。
+    /// 大矩形：框边环带命中、内部不命中（内部要留给绘制）。
     #[test]
     fn frame_edge_hits_border_band_only() {
         let (a, b) = (Point::new(50.0, 50.0), Point::new(250.0, 150.0));
@@ -324,6 +346,7 @@ mod tests {
                 b,
                 radius: 16.0,
                 corner: 0.0,
+                mode: crate::editor::BlurMode::Gaussian,
             },
             Kind::Glow { a, b, corner: 0.0 },
         ] {
@@ -336,7 +359,7 @@ mod tests {
         }
     }
 
-    /// 序号标记（EDT-12）：只点一下不拖（只有徽标）也是有效对象，不算误触。
+    /// 序号标记：只点一下不拖（只有徽标）也是有效对象，不算误触。
     #[test]
     fn number_is_never_degenerate() {
         let obj = rect_like(Kind::Number {
@@ -345,6 +368,8 @@ mod tests {
             mark: crate::editor::Badge::Num(1),
             font_size: 20.0,
             radius: 14.0,
+            style: crate::editor::BadgeStyle::FilledCircle,
+            format: crate::editor::SerialFormat::Arabic,
         });
         assert!(!is_degenerate(&obj), "序号徽标不应被判为误触丢弃");
     }
@@ -356,12 +381,13 @@ mod tests {
         assert!(!hit_frame_edge(&obj, 0, 0, base()), "箭头不应有框边命中");
     }
 
-    /// EDT-13 直线与箭头一致：只有两端点手柄，不画包围框，不参与框边命中。
+    /// 直线与箭头一致：只有两端点手柄，不画包围框，不参与框边命中。
     #[test]
     fn line_has_no_frame_edge() {
         let obj = rect_like(Kind::Line {
             from: Point::new(0.0, 0.0),
             to: Point::new(100.0, 100.0),
+            wavy: false,
         });
         assert!(!hit_frame_edge(&obj, 0, 0, base()), "直线不应有框边命中");
         let f = objedit::frame_of(&obj);
@@ -371,17 +397,19 @@ mod tests {
         );
     }
 
-    /// EDT-13/14/15：新工具的误触判定（过小直线 / 过小椭圆 / 点太少或路径过短的手绘）。
+    /// 新工具的误触判定（过小直线 / 过小椭圆 / 点太少或路径过短的手绘）。
     #[test]
     fn new_tools_degenerate_detection() {
         let tiny_line = rect_like(Kind::Line {
             from: Point::new(10.0, 10.0),
             to: Point::new(11.0, 11.0),
+            wavy: false,
         });
         assert!(is_degenerate(&tiny_line), "过短直线应视为误触");
         let line = rect_like(Kind::Line {
             from: Point::new(10.0, 10.0),
             to: Point::new(90.0, 10.0),
+            wavy: false,
         });
         assert!(!is_degenerate(&line), "正常直线不应丢弃");
 
@@ -428,16 +456,36 @@ mod tests {
             ]),
         });
         assert!(!is_degenerate(&hand), "正常手绘不应丢弃");
+
+        let brush_dab = rect_like(Kind::BlurBrush {
+            pts: std::sync::Arc::new(vec![Point::new(30.0, 30.0)]),
+            brush_size: 32.0,
+            radius: 16.0,
+            mode: crate::editor::BlurMode::Mosaic,
+        });
+        assert!(!is_degenerate(&brush_dab), "单点画笔打码应有效");
+        let tiny_loupe = rect_like(Kind::Loupe {
+            center: Point::new(50.0, 50.0),
+            radius: 8.0,
+            zoom: 2.0,
+        });
+        assert!(is_degenerate(&tiny_loupe), "过小放大镜应视为误触");
+        let loupe = rect_like(Kind::Loupe {
+            center: Point::new(50.0, 50.0),
+            radius: 36.0,
+            zoom: 2.0,
+        });
+        assert!(!is_degenerate(&loupe), "正常放大镜不应丢弃");
     }
 
-    /// ADR 0036：模式决定「画还是拖」，位置只决定「拖什么」。
+    /// 模式决定「画还是拖」，位置只决定「拖什么」。
     #[test]
     fn mode_decides_draw_or_drag() {
         use crate::editor::{Mode, Tool};
         // 移动态：对象 → 移对象；空白 → 平移选区（绝不绘制）
         assert_eq!(inside_target(Mode::Move, Some(3), false, false), PickTarget::ObjBody(3));
         assert_eq!(inside_target(Mode::Move, None, false, false), PickTarget::MoveSelection);
-        // 绘制态：空白 → 绘制；对象内部 → 绘制（ADR 0023 §1）；Ctrl / 框边 → 移对象
+        // 绘制态：空白 → 绘制；对象内部 → 绘制；Ctrl / 框边 → 移对象
         assert_eq!(
             inside_target(Mode::Draw(Tool::Rect), None, false, false),
             PickTarget::InsideEmpty
@@ -469,7 +517,7 @@ mod tests {
         }
     }
 
-    /// 命中半径随界面缩放放大（CAP-5）：100% 下 8px 外不命中，200% 下命中。
+    /// 命中半径随界面缩放放大：100% 下 8px 外不命中，200% 下命中。
     #[test]
     fn frame_edge_scales_with_dpi() {
         let obj = rect_like(Kind::Rect {

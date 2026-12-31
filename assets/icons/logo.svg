@@ -1,18 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="60 40 518 518" width="518" height="518">
-  <g fill="none" stroke="#1E6FD9" stroke-width="44" stroke-linecap="round" stroke-linejoin="round">
-    <!-- 外框:严格横平竖直 -->
-    <rect x="145" y="148" width="348" height="302" rx="10"/>
-    <!-- 四个裁剪标记 -->
-    <line x1="152" y1="90" x2="152" y2="148"/>
-    <line x1="90" y1="148" x2="145" y2="148"/>
-    <line x1="493" y1="450" x2="548" y2="450"/>
-    <line x1="485" y1="450" x2="485" y2="508"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="porcelain" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FAFAFC"/>
+      <stop offset="55%" stop-color="#EFEFF2"/>
+      <stop offset="100%" stop-color="#E2E2E7"/>
+    </linearGradient>
+    <radialGradient id="dome" cx="34%" cy="28%" r="68%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.86"/>
+      <stop offset="65%" stop-color="#F2F2F5" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+    </radialGradient>
+  </defs>
+  <rect x="22" y="22" width="468" height="468" rx="112" fill="url(#porcelain)" stroke="#D4D4DA" stroke-width="4"/>
+  <circle cx="256" cy="256" r="196" fill="url(#dome)" stroke="#FFFFFF" stroke-width="8"/>
+  <g fill="none" stroke="#141416" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M148 214V168C148 156 156 148 168 148H214"/>
+    <path d="M298 148H344C356 148 364 156 364 168V214"/>
+    <path d="M148 298V344C148 356 156 364 168 364H214"/>
+    <path d="M298 364H344C356 364 364 356 364 344V298"/>
   </g>
-  <!-- 内部图片块 -->
-  <rect x="203" y="207" width="229" height="158" rx="6" fill="#1E6FD9"/>
-  <circle cx="232" cy="233" r="10" fill="#fff"/>
-  <circle cx="405" cy="231" r="10" fill="#fff"/>
-  <!-- 光标 -->
-  <path d="M338 285 L434 335 L398 345 L428 385 L410 397 L380 358 L362 392 Z"
-        fill="#1E6FD9" stroke="#fff" stroke-width="9" stroke-linejoin="round"/>
+  <path d="M256 226V286M226 256H286" stroke="#141416" stroke-width="14" stroke-linecap="round"/>
 </svg>

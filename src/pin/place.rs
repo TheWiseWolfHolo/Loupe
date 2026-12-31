@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 贴图落点计算（PIN-1）：原位 / 居中两种策略。
+//! 贴图落点计算：原位 / 居中两种策略。
 //!
 //! **居中必须按「一块显示器」算，不能按虚拟屏**：`SM_CXVIRTUALSCREEN` 是所有显示器的
 //! 并集，副屏挂在左侧或右侧时它的中心落在两块屏的接缝上，贴图就会一半在左屏一半在右屏
-//! （issue #152 追问：主屏在右时 F3 贴图出现在两个屏幕中间）。原先只有单屏 / 主屏在左上
+//! （追问：主屏在右时 F3 贴图出现在两个屏幕中间）。原先只有单屏 / 主屏在左上
 //! 时二者才等价，所以一直没暴露。原位贴图仍按虚拟屏限幅 —— 选区本来就可能跨屏。
 
 use windows::Win32::Foundation::POINT;
@@ -20,7 +20,7 @@ pub(super) fn resolve(pin_place: PinPosition, at: Option<(i32, i32)>, size: (i32
     match (pin_place, at) {
         // 原位：坐标已含虚拟屏偏移（覆盖层画布 → 屏幕，见 overlay/annotate/output.rs 的
         // to_screen），只限幅回屏幕上、不再做任何居中
-        (PinPosition::Original, Some((sx, sy))) => clamp_in(virtual_screen(), (sx, sy), size),
+        (PinPosition::Original, Some((sx, sy))) => keep_reachable(virtual_screen(), (sx, sy), size),
         // 居中（剪贴板贴图 / 设置了居中）：按光标所在显示器，跨屏接缝处不算数
         _ => centered_in(cursor_screen().unwrap_or_else(virtual_screen), size, n),
     }
@@ -34,6 +34,17 @@ fn centered_in(screen: (i32, i32, i32, i32), size: (i32, i32), n: i32) -> (i32, 
         screen,
         (vx + vw / 2 - w / 2 + n * 20, vy + vh / 2 - h / 2 + n * 20),
         size,
+    )
+}
+
+/// 原位贴图：位置一个像素都不挪（全屏截图就该严丝合缝盖在原处），
+/// 只在整张图几乎落到屏幕外时拉回来，保证至少露出 `GRAB` 像素可以拖。
+fn keep_reachable(screen: (i32, i32, i32, i32), (px, py): (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
+    const GRAB: i32 = 48;
+    let (vx, vy, vw, vh) = screen;
+    (
+        px.clamp(vx + GRAB - w.max(GRAB), vx + vw - GRAB),
+        py.clamp(vy + GRAB - h.max(GRAB), vy + vh - GRAB),
     )
 }
 
@@ -67,6 +78,51 @@ fn cursor_screen() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// 查询点 `(x, y)` 所在显示器的工作区矩形 `rcWork = (left, top, width, height)`；失败时回退虚拟屏。
+pub(super) fn monitor_work_area_at(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !mon.0.is_null() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut info).as_bool() {
+                let r = info.rcWork;
+                return (r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1));
+            }
+        }
+        virtual_screen()
+    }
+}
+
+/// 根据贴图定位策略与可选原位坐标查询目标显示器工作区 `rcWork = (left, top, width, height)`。
+pub(super) fn work_area_for(pin_place: PinPosition, at: Option<(i32, i32)>) -> (i32, i32, i32, i32) {
+    if let (PinPosition::Original, Some((sx, sy))) = (pin_place, at) {
+        return monitor_work_area_at(sx, sy);
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        return monitor_work_area_at(pt.x, pt.y);
+    }
+    monitor_work_area_at(0, 0)
+}
+
+/// 将已夹紧视口高度的超长贴图窗口原点收敛进目标显示器工作区内，避免溢出任务栏或屏幕底部。
+pub(super) fn clamp_tall_origin(
+    work_area: (i32, i32, i32, i32),
+    (px, py): (i32, i32),
+    (w, h): (i32, i32),
+) -> (i32, i32) {
+    const MARGIN: i32 = 8;
+    let (wx, wy, ww, wh) = work_area;
+    let min_x = wx + MARGIN;
+    let min_y = wy + MARGIN;
+    let max_x = (wx + ww - w - MARGIN).max(min_x);
+    let max_y = (wy + wh - h - MARGIN).max(min_y);
+    (px.clamp(min_x, max_x), py.clamp(min_y, max_y))
+}
+
 /// 虚拟屏幕矩形（多显示器统一坐标）。
 fn virtual_screen() -> (i32, i32, i32, i32) {
     unsafe {
@@ -86,7 +142,7 @@ mod tests {
     const SINGLE: (i32, i32, i32, i32) = (0, 0, 1920, 1080);
     /// 副屏挂在左侧：虚拟屏原点为负，接缝在 x = 0。
     const SECOND_LEFT: (i32, i32, i32, i32) = (-1920, 0, 1920, 1080);
-    /// 主屏在右的布局（issue #152 提问者）：虚拟屏是 (-1920, 0, 3840, 1080)。
+    /// 主屏在右的布局（提问者）：虚拟屏是 (-1920, 0, 3840, 1080)。
     const VIRTUAL_WIDE: (i32, i32, i32, i32) = (-1920, 0, 3840, 1080);
 
     #[test]
@@ -102,7 +158,7 @@ mod tests {
         assert!(x >= SECOND_LEFT.0 && x + 400 <= SECOND_LEFT.0 + SECOND_LEFT.2);
     }
 
-    /// 虚拟屏居中会把贴图横跨接缝（x 落在两屏之间）——这正是 issue #152 追问的现象，
+    /// 虚拟屏居中会把贴图横跨接缝（x 落在两屏之间）——这正是追问的现象，
     /// 与「按光标屏居中」对照，守住两条策略的区别。
     #[test]
     fn virtual_screen_center_straddles_the_seam() {
@@ -128,5 +184,28 @@ mod tests {
         assert_eq!(clamp_in(VIRTUAL_WIDE, (-1000, 200), (400, 300)), (-1000, 200));
         // 越出虚拟屏左边界时拉回 4px
         assert_eq!(clamp_in(VIRTUAL_WIDE, (-2000, 200), (400, 300)), (-1916, 200));
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    #[test]
+    fn original_position_is_kept_exactly_unless_the_pin_would_be_lost() {
+        let screen = (0, 0, 1920, 1080);
+        assert_eq!(keep_reachable(screen, (0, 0), (1920, 1080)), (0, 0), "全屏截图不偏移");
+        assert_eq!(
+            keep_reachable(screen, (-2, -2), (1924, 1084)),
+            (-2, -2),
+            "带边框的全屏贴图也不挪"
+        );
+        assert_eq!(keep_reachable(screen, (300, 200), (400, 300)), (300, 200));
+        assert_eq!(
+            keep_reachable(screen, (5000, 5000), (400, 300)),
+            (1872, 1032),
+            "跑到屏幕外的拉回来"
+        );
+        assert_eq!(keep_reachable(screen, (-5000, 10), (400, 300)), (-352, 10));
     }
 }

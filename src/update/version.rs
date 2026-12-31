@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 版本比较（SYS-7）：只处理本项目的三段式版本号，不引入 semver crate。
+//! 版本比较：只处理本项目的三段式版本号，不引入 semver crate。
 //! 预发布后缀（`-beta`）一律视为小于同号正式版，避免测试包被当成新版本推送。
 
 /// 解析后的版本号。
