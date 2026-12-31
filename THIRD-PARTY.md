@@ -161,7 +161,7 @@ Loupe 使用 **GPL-3.0-only**。Cargo 锁定的第三方依赖共 239 个 crate�
 - either 1.19.0
 - fdeflate 0.3.7
 - find-msvc-tools 0.1.14
-- fips204 0.5.0
+- fips204 0.5.2
 - flate2 1.1.10
 - futures-core 0.3.34
 - futures-task 0.3.34

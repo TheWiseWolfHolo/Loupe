@@ -736,7 +736,7 @@ fn verify_face_candidate(pixmap: &Pixmap, x0: i32, y0: i32, x1: i32, y1: i32) ->
             }
             y += step;
         }
-        (c > 0).then(|| (s / c as f64) as f32)
+        if c > 0 { Some((s / c as f64) as f32) } else { None }
     };
 
     let cheek_luma = mean_box_luma(0.50, 0.70)?;
